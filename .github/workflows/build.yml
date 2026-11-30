@@ -57,6 +57,7 @@ jobs:
             --collect-all aiohttp `
             --collect-all aiohttp_socks `
             --collect-all rich `
+            --collect-all proxy_scraper `
             main.py
 
       - name: Upload Artifact

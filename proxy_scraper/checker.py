@@ -1,13 +1,12 @@
-"""Async proxy validator.
+"""Async proxy validator — tuned for large lists (100k–500k+).
 
-Each proxy is checked against a rotating pool of "judge" endpoints that
-return the caller's IP. We sample latency twice, take the minimum, and reject
-proxies whose variance is too high (the second sample taking 2x+ the first is
-a strong signal of a flaky tunnel).
+Speed path:
+  1. Optional TCP pre-filter (asyncio open_connection) — drops dead ports fast.
+  2. Single-sample judge check in ``fast`` mode (no variance / 2nd sample).
+  3. One ClientSession attempt per proxy (no nested session spam).
 
-We also opportunistically tag each working proxy with:
-    - anonymity level (transparent / anonymous / elite) via httpbin.org/headers
-    - country code via ip-api.com (batched, only for the working set)
+Accuracy path (default / recommended presets):
+  2 samples, variance rejection, optional anonymity + geo enrichment.
 """
 
 from __future__ import annotations
@@ -27,14 +26,8 @@ from .parser import Proxy
 from .protocols import Protocol
 from .utils import proxy_url
 
-# ---------------------------------------------------------------------------
-# Judge endpoints — small endpoints that return the caller's IP. Keep this
-# list short: every additional judge is another DNS+TLS+connection cost on
-# cold start. Three is the sweet spot.
-# ---------------------------------------------------------------------------
-
+# Judge endpoints — small IP-echo services.
 JUDGES: tuple[tuple[str, str], ...] = (
-    # (url, expected substring in response body — used to confirm it's a real echo)
     ("http://api.ipify.org", ""),
     ("http://checkip.amazonaws.com", ""),
     ("http://ifconfig.me/ip", ""),
@@ -42,12 +35,11 @@ JUDGES: tuple[tuple[str, str], ...] = (
     ("https://ifconfig.io/ip", ""),
 )
 
-# How many of those judges we sample per proxy check (max 3 keeps it fast).
 SAMPLES_PER_CHECK: int = 2
-
-# Variance threshold: if the slower sample takes > this multiple of the
-# faster one, the proxy is rejected as "flaky".
 LATENCY_VARIANCE_MULTIPLIER: float = 2.5
+
+# Fast TCP pre-filter defaults
+TCP_PREFILTER_TIMEOUT: float = 1.5
 
 
 @dataclass(slots=True)
@@ -76,14 +68,56 @@ class CheckResult:
         }
 
 
+async def tcp_alive(proxy: Proxy, *, timeout: float = TCP_PREFILTER_TIMEOUT) -> bool:
+    """Cheap TCP connect check — no proxy handshake, just is the port open."""
+    try:
+        conn = asyncio.open_connection(proxy.ip, proxy.port)
+        reader, writer = await asyncio.wait_for(conn, timeout=timeout)
+        writer.close()
+        try:
+            await writer.wait_closed()
+        except Exception:
+            pass
+        return True
+    except (asyncio.TimeoutError, OSError, ConnectionError):
+        return False
+
+
+async def tcp_prefilter(
+    work: list[tuple[Proxy, Protocol]],
+    *,
+    concurrency: int = 2000,
+    timeout: float = TCP_PREFILTER_TIMEOUT,
+    progress_cb: Callable[[int, int], None] | None = None,
+) -> list[tuple[Proxy, Protocol]]:
+    """Keep only targets whose TCP port accepts a connection."""
+    if not work:
+        return []
+    sem = asyncio.Semaphore(concurrency)
+    total = len(work)
+    done = 0
+    lock = asyncio.Lock()
+    kept: list[tuple[Proxy, Protocol]] = []
+
+    async def one(p: Proxy, proto: Protocol) -> None:
+        nonlocal done
+        async with sem:
+            ok = await tcp_alive(p, timeout=timeout)
+        async with lock:
+            done += 1
+            if ok:
+                kept.append((p, proto))
+            if progress_cb is not None and (done % 500 == 0 or done == total):
+                progress_cb(done, total)
+
+    await asyncio.gather(*(one(p, proto) for p, proto in work))
+    return kept
+
+
 def _connector_for(protocol: Protocol, proxy: Proxy) -> aiohttp.BaseConnector:
-    """Build an aiohttp connector that routes through the given proxy."""
     url = proxy_url(proxy, protocol)
     if protocol == Protocol.HTTP:
-        # Plain HTTP/HTTPS proxy.
-        from aiohttp import TCPConnector
-
-        return TCPConnector()
+        return aiohttp.TCPConnector(ssl=False, force_close=True, limit=1)
     if protocol in (Protocol.SOCKS4, Protocol.SOCKS5):
         return ProxyConnector.from_url(url)
     raise ValueError(f"unsupported protocol: {protocol}")
@@ -96,26 +130,24 @@ async def _sample_judge(
     *,
     timeout: float,
 ) -> float:
-    """Make a single GET through the proxy and return the elapsed time.
-
-    Returns ``float("inf")`` on any failure (timeout, connection error,
-    non-2xx, empty body).
-    """
+    """One GET through the proxy; return latency ms or +inf on failure."""
     start = time.perf_counter()
+    connector = _connector_for(protocol, proxy)
     try:
-        connector = _connector_for(protocol, proxy)
-        async with aiohttp.ClientSession(connector=connector) as session, session.get(
-            judge_url,
-            timeout=aiohttp.ClientTimeout(total=timeout, connect=min(3.0, timeout)),
-            allow_redirects=False,
-        ) as resp:
-            if resp.status != 200:
-                return float("inf")
-            await resp.read()
+        timeout_obj = aiohttp.ClientTimeout(total=timeout, connect=min(2.5, timeout))
+        async with aiohttp.ClientSession(connector=connector, timeout=timeout_obj) as session:
+            kwargs: dict = {
+                "allow_redirects": False,
+            }
+            # HTTP proxy: pass proxy= URL so aiohttp uses the proxy CONNECT/GET path
+            if protocol == Protocol.HTTP:
+                kwargs["proxy"] = proxy_url(proxy, protocol)
+            async with session.get(judge_url, **kwargs) as resp:
+                if resp.status != 200:
+                    return float("inf")
+                await resp.read()
     except (asyncio.TimeoutError, aiohttp.ClientError, OSError, ValueError):
         return float("inf")
-    finally:
-        pass
     return (time.perf_counter() - start) * 1000.0
 
 
@@ -125,31 +157,35 @@ async def _check_proxy(
     *,
     timeout: float,
     retries: int,
+    fast: bool = False,
 ) -> CheckResult:
-    """Validate a proxy and return the result.
+    """Validate one proxy.
 
-    Strategy: pick ``SAMPLES_PER_CHECK`` distinct judge URLs (rotated per
-    proxy so the load on each judge is even), sample each one once, and
-    accept the proxy if at least one sample succeeds under the timeout.
+    ``fast=True``: one judge sample, no variance check (for huge lists).
     """
     samples: list[float] = []
-    judges = JUDGES[:SAMPLES_PER_CHECK]
-    for attempt in range(max(1, retries)):
+    n_samples = 1 if fast else SAMPLES_PER_CHECK
+    judges = JUDGES[: max(1, n_samples)]
+    attempts = 1 if fast else max(1, retries)
+
+    for attempt in range(attempts):
         judge_url, _ = judges[attempt % len(judges)]
         elapsed = await _sample_judge(proxy, protocol, judge_url, timeout=timeout)
         if elapsed != float("inf"):
             samples.append(elapsed)
-            if len(samples) >= SAMPLES_PER_CHECK:
+            if len(samples) >= n_samples:
                 break
 
     if not samples:
         return CheckResult(proxy=proxy, protocol=protocol, ok=False)
 
     best = min(samples)
-    worst = max(samples)
-    if worst > best * LATENCY_VARIANCE_MULTIPLIER and len(samples) > 1:
-        # The proxy is too inconsistent — likely a tunnel through a slow hop.
-        return CheckResult(proxy=proxy, protocol=protocol, ok=False, samples_ms=tuple(samples))
+    if not fast and len(samples) > 1:
+        worst = max(samples)
+        if worst > best * LATENCY_VARIANCE_MULTIPLIER:
+            return CheckResult(
+                proxy=proxy, protocol=protocol, ok=False, samples_ms=tuple(samples)
+            )
 
     return CheckResult(
         proxy=proxy,
@@ -167,11 +203,19 @@ async def check_all(
     timeout: float = 8.0,
     retries: int = 2,
     progress_cb: Callable[[int, int], None] | None = None,
+    fast: bool = False,
+    tcp_prefilter_enabled: bool = False,
+    tcp_concurrency: int = 2000,
+    tcp_timeout: float = TCP_PREFILTER_TIMEOUT,
 ) -> list[CheckResult]:
     """Validate every proxy in the input mapping.
 
-    Returns a flat list of ``CheckResult`` for both passing and failing
-    proxies. Callers should filter on ``.ok``.
+    Parameters
+    ----------
+    fast
+        One sample, skip latency-variance filter — much higher throughput.
+    tcp_prefilter_enabled
+        Run a bulk TCP connect pass first; only open ports get full checks.
     """
     work: list[tuple[Proxy, Protocol]] = []
     for proto, items in proxies.items():
@@ -180,16 +224,27 @@ async def check_all(
     if not work:
         return []
 
+    if tcp_prefilter_enabled:
+        work = await tcp_prefilter(
+            work,
+            concurrency=tcp_concurrency,
+            timeout=tcp_timeout,
+            progress_cb=progress_cb,
+        )
+        if not work:
+            return []
+
     sem = asyncio.Semaphore(concurrency)
     completed = 0
     total = len(work)
-    results: list[CheckResult] = []
     lock = asyncio.Lock()
 
     async def run(proxy: Proxy, protocol: Protocol) -> CheckResult:
         nonlocal completed
         async with sem:
-            res = await _check_proxy(proxy, protocol, timeout=timeout, retries=retries)
+            res = await _check_proxy(
+                proxy, protocol, timeout=timeout, retries=retries, fast=fast
+            )
         async with lock:
             completed += 1
             if progress_cb is not None:
@@ -208,11 +263,7 @@ async def enrich_results(
     geo: bool = True,
     geo_concurrency: int = 50,
 ) -> list[CheckResult]:
-    """Add anonymity and country metadata to working proxies.
-
-    Both passes only touch the working subset — anonymity costs one extra
-    request per proxy, and geo costs a batched ip-api call.
-    """
+    """Add anonymity and country metadata to working proxies only."""
     working = [r for r in results if r.ok]
     if not working:
         return list(results)

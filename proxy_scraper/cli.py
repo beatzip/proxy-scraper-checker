@@ -108,6 +108,22 @@ def build_parser() -> argparse.ArgumentParser:
         "(e.g. socks5://127.0.0.1:1080 or http://user:pass@host:8080). "
         "Also settable via config.toml [scraper] proxy=... or ZPS_SCRAPER_PROXY.",
     )
+    parser.add_argument(
+        "--fast",
+        action="store_true",
+        help="Fast check mode: 1 judge sample, no variance filter. Best for 100k+ lists.",
+    )
+    parser.add_argument(
+        "--tcp-prefilter",
+        action="store_true",
+        help="TCP connect pre-filter before full proxy check (drops dead ports cheaply).",
+    )
+    parser.add_argument(
+        "--tcp-concurrency",
+        type=int,
+        default=2000,
+        help="Concurrency for --tcp-prefilter (default 2000).",
+    )
     return parser
 
 
@@ -232,6 +248,9 @@ async def _do_check(
     preset_args: dict,
     *,
     show_dashboard: bool = True,
+    fast: bool = False,
+    tcp_prefilter_enabled: bool = False,
+    tcp_concurrency: int = 2000,
 ) -> list[CheckResult]:
     timeout = preset_args["timeout"]
     max_latency_ms = preset_args["max_latency_ms"]
@@ -245,6 +264,22 @@ async def _do_check(
         return []
 
     label = ", ".join(sorted(p.value for p in scraped))
+    if fast or tcp_prefilter_enabled:
+        bits = []
+        if tcp_prefilter_enabled:
+            bits.append(f"tcp-prefilter×{tcp_concurrency}")
+        if fast:
+            bits.append("fast-1-sample")
+        console.print(f"  [dim]Check mode: {', '.join(bits)}[/dim]")
+
+    check_kwargs = dict(
+        concurrency=concurrency,
+        timeout=timeout,
+        retries=retries,
+        fast=fast,
+        tcp_prefilter_enabled=tcp_prefilter_enabled,
+        tcp_concurrency=tcp_concurrency,
+    )
 
     if not show_dashboard:
         # Headless mode for CI / scripts.
@@ -253,10 +288,8 @@ async def _do_check(
                 console.print(f"  checked {done:,} / {total:,}", style=MUTED)
         return await check_all(
             scraped,
-            concurrency=concurrency,
-            timeout=timeout,
-            retries=retries,
             progress_cb=_on_update,
+            **check_kwargs,
         )
 
     import sys as _sys
@@ -284,10 +317,8 @@ async def _do_check(
 
             out = await _check_all(
                 scraped,
-                concurrency=concurrency,
-                timeout=timeout,
-                retries=retries,
                 progress_cb=on_update,
+                **check_kwargs,
             )
             results = list(out)
             runner.dashboard.update(
@@ -316,10 +347,8 @@ async def _do_check(
         nonlocal results
         out = await check_all(
             scraped,
-            concurrency=concurrency,
-            timeout=timeout,
-            retries=retries,
             progress_cb=None,
+            **check_kwargs,
         )
         results = out
         return out
@@ -398,6 +427,14 @@ async def cmd_scrape(args: argparse.Namespace) -> int:
     return 0
 
 
+def _check_flags(args: argparse.Namespace) -> dict:
+    return dict(
+        fast=bool(getattr(args, "fast", False)),
+        tcp_prefilter_enabled=bool(getattr(args, "tcp_prefilter", False)),
+        tcp_concurrency=int(getattr(args, "tcp_concurrency", 2000) or 2000),
+    )
+
+
 async def cmd_check(args: argparse.Namespace) -> int:
     if not args.input_file or not args.input_file.exists():
         console.print(f"[red]Input file not found: {args.input_file}[/red]")
@@ -405,18 +442,23 @@ async def cmd_check(args: argparse.Namespace) -> int:
     cfg = Config.load(args.config)
     protocols = _select_protocols(args)
     preset = _apply_preset(args)
+    cflags = _check_flags(args)
 
     scraped = _parse_input_file(args.input_file, protocols)
     if not scraped:
         return 1
 
     if cfg.enrichment.anonymity or cfg.enrichment.geo or getattr(args, "enrich", False):
-        results = await _do_check(scraped, preset, show_dashboard=not args.non_interactive)
+        results = await _do_check(
+            scraped, preset, show_dashboard=not args.non_interactive, **cflags
+        )
         results = await enrich_results(
             results, anonymity=cfg.enrichment.anonymity, geo=cfg.enrichment.geo
         )
     else:
-        results = await _do_check(scraped, preset, show_dashboard=not args.non_interactive)
+        results = await _do_check(
+            scraped, preset, show_dashboard=not args.non_interactive, **cflags
+        )
 
     formats = args.output_format or ["txt"]
     written = write_all(results, formats=formats, out_dir=args.out_dir)
@@ -429,6 +471,7 @@ async def cmd_run(args: argparse.Namespace) -> int:
     _apply_cli_overrides(cfg, args)
     protocols = _select_protocols(args)
     preset = _apply_preset(args)
+    cflags = _check_flags(args)
 
     scraped = await _do_scrape(protocols, cfg, include_extra=args.extra_sources)
     total = sum(len(v) for v in scraped.values())
@@ -446,12 +489,16 @@ async def cmd_run(args: argparse.Namespace) -> int:
     console.print()
 
     if cfg.enrichment.anonymity or cfg.enrichment.geo:
-        results = await _do_check(scraped, preset, show_dashboard=not args.non_interactive)
+        results = await _do_check(
+            scraped, preset, show_dashboard=not args.non_interactive, **cflags
+        )
         results = await enrich_results(
             results, anonymity=cfg.enrichment.anonymity, geo=cfg.enrichment.geo
         )
     else:
-        results = await _do_check(scraped, preset, show_dashboard=not args.non_interactive)
+        results = await _do_check(
+            scraped, preset, show_dashboard=not args.non_interactive, **cflags
+        )
 
     # Target filter
     if cfg.filter.enabled and cfg.filter.targets:

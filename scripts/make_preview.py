@@ -111,7 +111,7 @@ def render_banner() -> Image.Image:
     # Outer banner box — height sized to fit three lines on the right side.
     _panel(draw, (40, 60, W - 40, 160), border=HEADER_BORDER, fill=PANEL)
     _txt(draw, (75, 85), "ZYRE  PROXY SCRAPER", font=F_BIG, fill=GREEN)
-    _txt(draw, (75, 130), "v3.0.1", fill=MUTED)
+    _txt(draw, (75, 130), "v3.0.0", fill=MUTED)
     # Subtitle / stats on the right.
     _txt(draw, (W - 360, 78), "150 sources", fill=FG, font=F)
     _txt(draw, (W - 360, 103), "HTTP / SOCKS4 / SOCKS5", fill=MUTED, font=F_SM)
