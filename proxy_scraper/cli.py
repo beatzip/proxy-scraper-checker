@@ -190,7 +190,10 @@ async def _do_scrape(
     sem = asyncio.Semaphore(config.scraper.concurrency)
     out: dict[Protocol, set[Proxy]] = {p: set() for p in protocols}
     health = SourceHealthBook(auto_load=True)
-    found = 0
+    out_lock = asyncio.Lock()
+
+    def _unique_count() -> int:
+        return sum(len(v) for v in out.values())
 
     connector, session_kwargs = build_session_kwargs(
         concurrency=config.scraper.concurrency * 2,
@@ -199,10 +202,9 @@ async def _do_scrape(
 
     async with aiohttp.ClientSession(connector=connector, **session_kwargs) as session:
         async def run(source: Source) -> None:
-            nonlocal found
             async with sem:
                 if health.is_stale(source):
-                    progress.update(progress._done + 1, extra=f"{found:,} proxies")
+                    progress.update(progress._done + 1, extra=f"{_unique_count():,} unique")
                     return
                 try:
                     async with session.get(
@@ -218,9 +220,9 @@ async def _do_scrape(
                                 source_url=source.url,
                             )
                             if parsed:
-                                out[source.protocol].update(parsed)
+                                async with out_lock:
+                                    out[source.protocol].update(parsed)
                                 health.record_success(source, count=len(parsed))
-                                found += len(parsed)
                             else:
                                 health.record_failure(source)
                         else:
@@ -228,13 +230,12 @@ async def _do_scrape(
                 except (asyncio.TimeoutError, aiohttp.ClientError, Exception):
                     health.record_failure(source)
                 finally:
-                    progress.update(progress._done + 1, extra=f"{found:,} proxies")
+                    # Always show de-duplicated unique count (not sum of source hits).
+                    progress.update(progress._done + 1, extra=f"{_unique_count():,} unique")
 
         await asyncio.gather(*(run(s) for s in sources))
 
-    # Compute the deduped count once the work is done so the summary line
-    # matches the table that ``cmd_run`` / ``cmd_scrape`` will print next.
-    unique_total = sum(len(v) for v in out.values())
+    unique_total = _unique_count()
     progress.finish(
         f"Scraped {unique_total:,} unique proxies from {total_sources} "
         f"{'source' if total_sources == 1 else 'sources'}"

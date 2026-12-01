@@ -112,11 +112,128 @@ def _valid_port(port: int) -> bool:
 
 
 def _valid_ip(ip: str) -> bool:
+    """Reject non-routable / clearly junk addresses free lists love to emit."""
     try:
-        IPv4Address(ip)
+        addr = IPv4Address(ip)
     except ValueError:
         return False
+    # 0.0.0.0, 127/8, 10/8, 172.16/12, 192.168/16, link-local, multicast, reserved
+    if (
+        addr.is_unspecified
+        or addr.is_loopback
+        or addr.is_private
+        or addr.is_link_local
+        or addr.is_multicast
+        or addr.is_reserved
+    ):
+        return False
     return True
+
+
+# Ports that almost never appear on real SOCKS endpoints (HTTP-ish noise).
+_HTTPISH_PORTS: frozenset[int] = frozenset(
+    {
+        80,
+        443,
+        8000,
+        8008,
+        8080,
+        8081,
+        8082,
+        8085,
+        8088,
+        8090,
+        8118,
+        8181,
+        8443,
+        8880,
+        8888,
+        8889,
+        9000,
+        9090,
+        3127,
+        3128,
+        3129,
+        9999,
+        3125,
+        999,
+    }
+)
+
+# Ports typical for SOCKS4/5 free lists.
+_SOCKSISH_PORTS: frozenset[int] = frozenset(
+    {
+        1080,
+        1081,
+        1082,
+        1083,
+        1084,
+        1085,
+        1086,
+        1087,
+        1088,
+        1089,
+        1090,
+        4145,
+        4153,
+        5678,
+        7777,
+        9050,
+        9051,
+        9052,
+        9053,
+        9999,
+        10800,
+        10801,
+        10808,
+        10809,
+        10818,
+        10080,
+        11080,
+        6666,
+        6667,
+        7302,
+        1337,
+        6969,
+        31337,
+        42000,
+        62000,
+        7890,
+        2080,
+        2010,
+        2022,
+    }
+)
+
+
+def _port_ok_for_protocol(port: int, expected: Protocol | None) -> bool:
+    """Heuristic port filter by protocol bucket to cut cross-contamination.
+
+    - SOCKS sources: drop pure HTTP ports (80/443/8080/…).
+    - HTTP sources: drop pure SOCKS ports (1080/9050/4145/…).
+    Mixed/unknown ports still pass so we don't over-filter APIs that put
+    everything on random high ports.
+    """
+    if expected is None:
+        return True
+    if expected in (Protocol.SOCKS4, Protocol.SOCKS5):
+        # Reject clear HTTP-proxy ports; allow socksish + other high ports.
+        if port in _HTTPISH_PORTS and port not in _SOCKSISH_PORTS:
+            return False
+        return True
+    if expected == Protocol.HTTP:
+        if port in _SOCKSISH_PORTS and port not in _HTTPISH_PORTS:
+            return False
+        return True
+    return True
+
+
+def _sanitize(proxy: Proxy, expected: Protocol | None) -> Proxy | None:
+    if not _valid_ip(proxy.ip) or not _valid_port(proxy.port):
+        return None
+    if not _port_ok_for_protocol(proxy.port, expected):
+        return None
+    return proxy
 
 
 def _from_url_form(text: str) -> Iterator[Proxy]:
@@ -377,26 +494,40 @@ def parse(
 
     Tries structured (JSON) parsing first, then site-specific HTML parsers
     (when ``source_url`` is provided), then falls back to generic text extraction.
+
+    Always drops private/reserved IPs and applies protocol-aware port filters
+    when ``expected`` is set (SOCKS sources lose :80/:8080 noise, HTTP sources
+    lose pure :1080/:9050 SOCKS noise).
     """
     if not text:
         return set()
 
+    raw: list[Proxy] = []
+
     # 1. JSON first (many modern APIs)
     structured = _from_structured(text)
     if structured is not None:
-        items: list[Proxy] = list(structured)
+        items = list(structured)
         if items:
-            return _filter_by_protocol(items, expected)
+            raw = items
+        else:
+            raw = list(_from_text(text))
+    else:
+        # 2. Site-specific parser
+        site_parser = _get_site_parser(source_url)
+        if site_parser is not None:
+            items = list(site_parser(text))
+            raw = items if items else list(_from_text(text))
+        else:
+            # 3. Generic free-text / HTML fallback
+            raw = list(_from_text(text))
 
-    # 2. Site-specific parser
-    site_parser = _get_site_parser(source_url)
-    if site_parser is not None:
-        items = list(site_parser(text))
-        if items:
-            return set(items)
-
-    # 3. Generic free-text / HTML fallback
-    return set(_from_text(text))
+    out: set[Proxy] = set()
+    for p in raw:
+        cleaned = _sanitize(p, expected)
+        if cleaned is not None:
+            out.add(cleaned)
+    return out
 
 
 def _filter_by_protocol(

@@ -27,9 +27,25 @@ def test_parses_ip_port_user_pass() -> None:
 
 
 def test_parses_url_form_with_auth() -> None:
-    text = "socks5://user:pass@10.0.0.1:1080"
+    text = "socks5://user:pass@1.2.3.4:1080"
     result = parse(text)
-    assert Proxy("10.0.0.1", 1080, "user", "pass") in result
+    assert Proxy("1.2.3.4", 1080, "user", "pass") in result
+
+
+def test_rejects_private_and_http_ports_on_socks() -> None:
+    from proxy_scraper.protocols import Protocol
+
+    text = "0.0.0.0:80\n10.0.0.1:1080\n1.2.3.4:80\n1.2.3.4:1080\n"
+    result = parse(text, expected=Protocol.SOCKS5)
+    assert result == {Proxy("1.2.3.4", 1080)}
+
+
+def test_rejects_socks_ports_on_http() -> None:
+    from proxy_scraper.protocols import Protocol
+
+    text = "1.2.3.4:1080\n1.2.3.4:8080\n"
+    result = parse(text, expected=Protocol.HTTP)
+    assert result == {Proxy("1.2.3.4", 8080)}
 
 
 def test_parses_json_data_array() -> None:
