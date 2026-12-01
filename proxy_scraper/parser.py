@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from ipaddress import IPv4Address
 from urllib.parse import urlparse
@@ -448,7 +448,7 @@ def _parse_geonode(text: str) -> Iterator[Proxy]:
 
 
 # Host → specialized parser mapping
-_SITE_PARSERS: dict[str, callable] = {
+_SITE_PARSERS: dict[str, Callable[..., Iterable]] = {
     "spys.one": _parse_spys,
     "www.spys.one": _parse_spys,
     "hidemy.name": _parse_hidemy,
