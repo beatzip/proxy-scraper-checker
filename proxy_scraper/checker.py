@@ -12,6 +12,7 @@ Accuracy path (default / recommended presets):
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import time
 from collections.abc import Iterable
 from dataclasses import dataclass, field
@@ -74,10 +75,8 @@ async def tcp_alive(proxy: Proxy, *, timeout: float = TCP_PREFILTER_TIMEOUT) -> 
         conn = asyncio.open_connection(proxy.ip, proxy.port)
         reader, writer = await asyncio.wait_for(conn, timeout=timeout)
         writer.close()
-        try:
+        with contextlib.suppress(Exception):
             await writer.wait_closed()
-        except Exception:
-            pass
         return True
     except (asyncio.TimeoutError, OSError, ConnectionError):
         return False

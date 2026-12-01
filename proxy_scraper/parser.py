@@ -118,16 +118,14 @@ def _valid_ip(ip: str) -> bool:
     except ValueError:
         return False
     # 0.0.0.0, 127/8, 10/8, 172.16/12, 192.168/16, link-local, multicast, reserved
-    if (
+    return not (
         addr.is_unspecified
         or addr.is_loopback
         or addr.is_private
         or addr.is_link_local
         or addr.is_multicast
         or addr.is_reserved
-    ):
-        return False
-    return True
+    )
 
 
 # Ports that almost never appear on real SOCKS endpoints (HTTP-ish noise).
@@ -218,13 +216,9 @@ def _port_ok_for_protocol(port: int, expected: Protocol | None) -> bool:
         return True
     if expected in (Protocol.SOCKS4, Protocol.SOCKS5):
         # Reject clear HTTP-proxy ports; allow socksish + other high ports.
-        if port in _HTTPISH_PORTS and port not in _SOCKSISH_PORTS:
-            return False
-        return True
+        return not (port in _HTTPISH_PORTS and port not in _SOCKSISH_PORTS)
     if expected == Protocol.HTTP:
-        if port in _SOCKSISH_PORTS and port not in _HTTPISH_PORTS:
-            return False
-        return True
+        return not (port in _SOCKSISH_PORTS and port not in _HTTPISH_PORTS)
     return True
 
 
@@ -508,16 +502,13 @@ def parse(
     structured = _from_structured(text)
     if structured is not None:
         items = list(structured)
-        if items:
-            raw = items
-        else:
-            raw = list(_from_text(text))
+        raw = items or list(_from_text(text))
     else:
         # 2. Site-specific parser
         site_parser = _get_site_parser(source_url)
         if site_parser is not None:
             items = list(site_parser(text))
-            raw = items if items else list(_from_text(text))
+            raw = items or list(_from_text(text))
         else:
             # 3. Generic free-text / HTML fallback
             raw = list(_from_text(text))
