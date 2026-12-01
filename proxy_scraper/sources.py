@@ -238,6 +238,59 @@ _HTTP_SOURCES: Final[tuple[Source, ...]] = (
     Source("https://www.proxyscan.io/api/proxy?format=txt&type=socks4", Protocol.SOCKS4),
     Source("https://www.proxyscan.io/api/proxy?format=txt&type=socks5", Protocol.SOCKS5),
 
+    # ----- ProxMint (re-validated every 30 min, real request-through-proxy) -----
+    Source("https://raw.githubusercontent.com/proxmint/free-proxy-list/main/proxies/http.txt", Protocol.HTTP, notes="proxmint github"),
+    Source("https://raw.githubusercontent.com/proxmint/free-proxy-list/main/proxies/https.txt", Protocol.HTTP),
+    Source("https://raw.githubusercontent.com/proxmint/free-proxy-list/main/proxies/socks4.txt", Protocol.SOCKS4),
+    Source("https://raw.githubusercontent.com/proxmint/free-proxy-list/main/proxies/socks5.txt", Protocol.SOCKS5),
+    Source("https://proxmint.com/api/free-proxies?protocol=http&format=txt", Protocol.HTTP, notes="proxmint api"),
+    Source("https://proxmint.com/api/free-proxies?protocol=https&format=txt", Protocol.HTTP),
+    Source("https://proxmint.com/api/free-proxies?protocol=socks4&format=txt", Protocol.SOCKS4),
+    Source("https://proxmint.com/api/free-proxies?protocol=socks5&format=txt", Protocol.SOCKS5),
+
+    # ----- ProxyWing (checked every 5 min, free API no key) -----
+    Source("https://proxywing.com/api/free-proxy-list?format=txt&protocol=http&proxy_format=ipport", Protocol.HTTP, notes="proxywing api"),
+    Source("https://proxywing.com/api/free-proxy-list?format=txt&protocol=https&proxy_format=ipport", Protocol.HTTP),
+    Source("https://proxywing.com/api/free-proxy-list?format=txt&protocol=socks4&proxy_format=ipport", Protocol.SOCKS4),
+    Source("https://proxywing.com/api/free-proxy-list?format=txt&protocol=socks5&proxy_format=ipport", Protocol.SOCKS5),
+
+    # ----- FusionProxies (5-source merge, ~30 min) -----
+    Source("https://raw.githubusercontent.com/FusionProxies/free-proxy-list/main/proxies/http.txt", Protocol.HTTP, notes="FusionProxies"),
+    Source("https://raw.githubusercontent.com/FusionProxies/free-proxy-list/main/proxies/socks4.txt", Protocol.SOCKS4),
+    Source("https://raw.githubusercontent.com/FusionProxies/free-proxy-list/main/proxies/socks5.txt", Protocol.SOCKS5),
+
+    # ----- maximilianfeix (hourly real handshake + second request) -----
+    Source("https://raw.githubusercontent.com/maximilianfeix/free-proxy-list/main/http.txt", Protocol.HTTP, notes="maximilianfeix"),
+    Source("https://raw.githubusercontent.com/maximilianfeix/free-proxy-list/main/socks4.txt", Protocol.SOCKS4),
+    Source("https://raw.githubusercontent.com/maximilianfeix/free-proxy-list/main/socks5.txt", Protocol.SOCKS5),
+    Source("https://proxy-scraper.de/http.txt", Protocol.HTTP, notes="proxy-scraper.de mirror"),
+    Source("https://proxy-scraper.de/socks4.txt", Protocol.SOCKS4),
+    Source("https://proxy-scraper.de/socks5.txt", Protocol.SOCKS5),
+
+    # ----- proxio-io (every ~20 min, protocol-checked) -----
+    Source("https://raw.githubusercontent.com/proxio-io/proxy-list/main/http.txt", Protocol.HTTP, notes="proxio-io"),
+    Source("https://raw.githubusercontent.com/proxio-io/proxy-list/main/socks4.txt", Protocol.SOCKS4),
+    Source("https://raw.githubusercontent.com/proxio-io/proxy-list/main/socks5.txt", Protocol.SOCKS5),
+
+    # ----- proxy-free (every ~30 min) -----
+    Source("https://raw.githubusercontent.com/proxy-free/free-proxy-list/main/http.txt", Protocol.HTTP, notes="proxy-free"),
+    Source("https://raw.githubusercontent.com/proxy-free/free-proxy-list/main/socks4.txt", Protocol.SOCKS4),
+    Source("https://raw.githubusercontent.com/proxy-free/free-proxy-list/main/socks5.txt", Protocol.SOCKS5),
+
+    # ----- HProxy live API (keyless; GitHub raw already present) -----
+    Source("https://hproxy.com/api/proxy-list?format=txt&protocol=http", Protocol.HTTP, notes="hproxy api"),
+    Source("https://hproxy.com/api/proxy-list?format=txt&protocol=socks4", Protocol.SOCKS4),
+    Source("https://hproxy.com/api/proxy-list?format=txt&protocol=socks5", Protocol.SOCKS5),
+
+    # ----- stormsia (frequent refresh; protocol-prefixed lines OK for parser) -----
+    Source("https://raw.githubusercontent.com/stormsia/proxy-list/main/http.txt", Protocol.HTTP, notes="stormsia"),
+    Source("https://raw.githubusercontent.com/stormsia/proxy-list/main/socks5.txt", Protocol.SOCKS5),
+
+    # ----- Vann-Dev (raw lists; check will filter dead) -----
+    Source("https://raw.githubusercontent.com/Vann-Dev/proxy-list/main/proxies/http.txt", Protocol.HTTP, notes="Vann-Dev"),
+    Source("https://raw.githubusercontent.com/Vann-Dev/proxy-list/main/proxies/socks4.txt", Protocol.SOCKS4),
+    Source("https://raw.githubusercontent.com/Vann-Dev/proxy-list/main/proxies/socks5.txt", Protocol.SOCKS5),
+
     # ----- More free APIs / raw lists (no signup) -----
     Source("https://www.proxy-list.download/api/v1/get?type=http", Protocol.HTTP),
     Source("https://www.proxy-list.download/api/v1/get?type=https", Protocol.HTTP),
