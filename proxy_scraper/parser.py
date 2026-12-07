@@ -290,12 +290,12 @@ def _port_ok_for_protocol(port: int, expected: Protocol | None) -> bool:
     if expected is None:
         return True
     if expected in (Protocol.SOCKS4, Protocol.SOCKS5):
-        if port in _HTTPISH_PORTS or port in _BLOCKED_SERVICE_PORTS:
-            return False
-        if port < 1024:
-            return False
-        # Known SOCKS ports always ok; other non-blocked high ports ok.
-        return True
+        # Reject HTTP-ish, service, and privileged ports; keep the rest.
+        return not (
+            port in _HTTPISH_PORTS
+            or port in _BLOCKED_SERVICE_PORTS
+            or port < 1024
+        )
     if expected == Protocol.HTTP:
         return not (port in _SOCKSISH_PORTS and port not in _HTTPISH_PORTS)
     return True

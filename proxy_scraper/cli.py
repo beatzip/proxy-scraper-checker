@@ -250,7 +250,7 @@ async def _do_scrape(
         # Cross-bucket overlap (same ip:port labeled under 2+ protocols)
         from collections import Counter
         addr_hits: Counter[tuple[str, int]] = Counter()
-        for proto, proxies in out.items():
+        for _proto, proxies in out.items():
             for p in proxies:
                 addr_hits[(p.ip, p.port)] += 1
         multi = sum(1 for n in addr_hits.values() if n > 1)
