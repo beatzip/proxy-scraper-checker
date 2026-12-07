@@ -401,10 +401,24 @@ ALL_SOURCES: Final[tuple[Source, ...]] = _HTTP_SOURCES + _EXTRA_SOURCES
 
 
 def sources_for(protocols: Iterable[Protocol], *, include_extra: bool = False) -> tuple[Source, ...]:
-    """Return the subset of sources that match any of the given protocols."""
+    """Return the subset of sources that match any of the given protocols.
+
+    Deduplicates by ``(url, protocol)`` so the same endpoint is not fetched
+    twice when it was listed more than once in the catalog.
+    """
     wanted = set(protocols)
     pool = ALL_SOURCES if include_extra else _HTTP_SOURCES
-    return tuple(s for s in pool if s.protocol in wanted)
+    seen: set[tuple[str, Protocol]] = set()
+    out: list[Source] = []
+    for s in pool:
+        if s.protocol not in wanted:
+            continue
+        key = (s.url, s.protocol)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(s)
+    return tuple(out)
 
 
 def sources_by_protocol(

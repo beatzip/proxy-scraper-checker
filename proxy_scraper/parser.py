@@ -132,33 +132,93 @@ def _valid_ip(ip: str) -> bool:
 _HTTPISH_PORTS: frozenset[int] = frozenset(
     {
         80,
+        81,
         443,
         8000,
+        8001,
         8008,
         8080,
         8081,
         8082,
+        8083,
+        8084,
         8085,
+        8086,
+        8087,
         8088,
+        8089,
         8090,
+        8091,
         8118,
+        8123,
         8181,
         8443,
         8880,
+        8881,
         8888,
         8889,
+        8899,
         9000,
+        9001,
+        9002,
         9090,
+        9091,
+        9200,
+        9443,
+        3124,
+        3125,
+        3126,
         3127,
         3128,
         3129,
-        9999,
-        3125,
+        3130,
+        8009,
+        8010,
         999,
+        9999,
+        312,
+        800,
+        888,
+        811,
     }
 )
 
-# Ports typical for SOCKS4/5 free lists.
+# Well-known service / non-proxy ports — never keep these on SOCKS lists.
+_BLOCKED_SERVICE_PORTS: frozenset[int] = frozenset(
+    {
+        20,
+        21,
+        22,
+        23,
+        25,
+        53,
+        110,
+        111,
+        119,
+        135,
+        139,
+        143,
+        161,
+        389,
+        445,
+        465,
+        587,
+        993,
+        995,
+        1433,
+        1521,
+        2049,
+        3306,
+        3389,
+        5432,
+        5900,
+        6379,
+        11211,
+        27017,
+    }
+)
+
+# Ports typical for SOCKS4/5 free lists (allowlist boost — always kept if not blocked).
 _SOCKSISH_PORTS: frozenset[int] = frozenset(
     {
         1080,
@@ -180,7 +240,6 @@ _SOCKSISH_PORTS: frozenset[int] = frozenset(
         9051,
         9052,
         9053,
-        9999,
         10800,
         10801,
         10808,
@@ -200,6 +259,19 @@ _SOCKSISH_PORTS: frozenset[int] = frozenset(
         2080,
         2010,
         2022,
+        10000,
+        10001,
+        20000,
+        20001,
+        40000,
+        50000,
+        60000,
+        8989,
+        1078,
+        1079,
+        2362,
+        45554,
+        45791,
     }
 )
 
@@ -207,16 +279,23 @@ _SOCKSISH_PORTS: frozenset[int] = frozenset(
 def _port_ok_for_protocol(port: int, expected: Protocol | None) -> bool:
     """Heuristic port filter by protocol bucket to cut cross-contamination.
 
-    - SOCKS sources: drop pure HTTP ports (80/443/8080/…).
-    - HTTP sources: drop pure SOCKS ports (1080/9050/4145/…).
-    Mixed/unknown ports still pass so we don't over-filter APIs that put
-    everything on random high ports.
+    SOCKS (strict):
+      - reject HTTP-ish ports, well-known service ports, and privileged <1024
+      - always keep known SOCKS-ish ports
+      - other high ports (>=1024) still allowed (many real SOCKS listen there)
+
+    HTTP:
+      - reject pure SOCKS-ish ports that are not also HTTP-ish
     """
     if expected is None:
         return True
     if expected in (Protocol.SOCKS4, Protocol.SOCKS5):
-        # Reject clear HTTP-proxy ports; allow socksish + other high ports.
-        return not (port in _HTTPISH_PORTS and port not in _SOCKSISH_PORTS)
+        if port in _HTTPISH_PORTS or port in _BLOCKED_SERVICE_PORTS:
+            return False
+        if port < 1024:
+            return False
+        # Known SOCKS ports always ok; other non-blocked high ports ok.
+        return True
     if expected == Protocol.HTTP:
         return not (port in _SOCKSISH_PORTS and port not in _HTTPISH_PORTS)
     return True

@@ -240,6 +240,25 @@ async def _do_scrape(
         f"Scraped {unique_total:,} unique proxies from {total_sources} "
         f"{'source' if total_sources == 1 else 'sources'}"
     )
+    # Per-protocol breakdown (unique within each bucket — same ip:port may
+    # appear in more than one protocol if different sources claimed it).
+    parts = []
+    for proto in sorted(out.keys(), key=lambda p: p.value):
+        parts.append(f"{proto.value}={len(out[proto]):,}")
+    if parts:
+        console.print(f"  [dim]by protocol: {'  '.join(parts)}[/dim]")
+        # Cross-bucket overlap (same ip:port labeled under 2+ protocols)
+        from collections import Counter
+        addr_hits: Counter[tuple[str, int]] = Counter()
+        for proto, proxies in out.items():
+            for p in proxies:
+                addr_hits[(p.ip, p.port)] += 1
+        multi = sum(1 for n in addr_hits.values() if n > 1)
+        if multi:
+            console.print(
+                f"  [dim]cross-protocol overlap: {multi:,} addresses appear "
+                f"in more than one protocol bucket[/dim]"
+            )
     health.save()
     return out
 
@@ -566,6 +585,34 @@ def date_str() -> str:
 # Entry point.
 # ---------------------------------------------------------------------------
 
+
+def _silence_proactor_noise(loop: asyncio.AbstractEventLoop) -> None:
+    """Swallow Windows Proactor SSL/connection-reset callback noise.
+
+    When dozens of HTTPS source fetches are cancelled or reset, asyncio on
+    Windows logs ConnectionResetError inside _call_connection_lost. Harmless
+    but floods the console; we filter only that pattern.
+    """
+    default_handler = loop.get_exception_handler()
+
+    def handler(loop: asyncio.AbstractEventLoop, context: dict) -> None:
+        exc = context.get("exception")
+        if isinstance(exc, ConnectionResetError):
+            return
+        # SSL errors during connection teardown on Windows
+        if isinstance(exc, OSError) and getattr(exc, "winerror", None) == 10054:
+            return
+        msg = context.get("message", "")
+        if isinstance(msg, str) and "_call_connection_lost" in msg:
+            return
+        if default_handler is not None:
+            default_handler(loop, context)
+        else:
+            loop.default_exception_handler(context)
+
+    loop.set_exception_handler(handler)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     raise_fd_limit_windows()
     parser = build_parser()
@@ -603,13 +650,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         console.print(banner())
         console.print()
 
-    try:
+    async def _run() -> int:
+        loop = asyncio.get_running_loop()
+        _silence_proactor_noise(loop)
         if cmd == "scrape":
-            rc = asyncio.run(cmd_scrape(args))
-        elif cmd == "check":
-            rc = asyncio.run(cmd_check(args))
-        else:
-            rc = asyncio.run(cmd_run(args))
+            return await cmd_scrape(args)
+        if cmd == "check":
+            return await cmd_check(args)
+        return await cmd_run(args)
+
+    try:
+        rc = asyncio.run(_run())
     except KeyboardInterrupt:
         console.print("\n[red]Interrupted by user.[/red]")
         return 130
