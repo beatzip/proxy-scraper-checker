@@ -13,7 +13,7 @@ from pathlib import Path
 from rich.console import Console
 
 from proxy_scraper.protocols import Protocol
-from proxy_scraper.wizard import run_wizard, wizard_to_namespace
+from proxy_scraper.wizard import _prompt_protocols, run_wizard, wizard_to_namespace
 
 
 def _stub_prompts(monkeypatch, *, action="1", protocols="1,2,3", formats="1", preset="2", extra="n", filt="1"):
@@ -73,3 +73,9 @@ def test_wizard_to_namespace():
     assert ns.input_file is None
     assert ns.extra_sources is False
     assert ns.out_dir == Path("./out")
+
+
+def test_enter_selects_all_protocols(monkeypatch):
+    monkeypatch.setattr("rich.prompt.Prompt.ask", lambda *a, **k: "")
+    selected = _prompt_protocols(_silent_console())
+    assert selected == [Protocol.HTTP, Protocol.SOCKS4, Protocol.SOCKS5]

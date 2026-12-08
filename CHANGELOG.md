@@ -3,6 +3,34 @@
 All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [3.3.1] — 2026-12-07
+
+### Fixed
+- Protocol URL schemes (`http://`, `socks4://`, `socks5://`) are preserved by
+  the parser and override a source's default protocol classification.
+- Structured JSON protocol metadata (`protocol`, `protocols`, `type`,
+  `scheme`) is routed into the correct output buckets; Geonode is now queried
+  through protocol-filtered endpoints.
+- Removed port-number protocol heuristics: ports such as 80, 1080, and 8080 do
+  not establish which proxy protocol an endpoint speaks.
+- Re-importing generated `working_<protocol>_*` and `scraped_<protocol>_*`
+  files now preserves their protocol even when the wizard has all protocols
+  selected. Mixed URL-form files retain their explicit schemes.
+- Raw scrape-only output is named `scraped_*`, not `working_*`; a raw scrape is
+  no longer presented as a validated working list.
+- Combined exports retain each proxy's protocol scheme. Non-200 responses in
+  the async scraper return the expected empty mapping.
+- Source failures trigger a one-hour cooldown rather than permanently
+  suppressing a source after five consecutive failures.
+- Exact duplicate source URL/protocol registrations are removed from the
+  runtime catalog (235 default + 27 optional feeds); no URL is registered
+  under multiple protocols.
+
+### Added
+- 16 per-protocol feeds from MADEVAL, Dahono, Litport, ProxyScraper, and GProxyNet.
+- Regression tests for protocol metadata, source inheritance, URL schemes,
+  deduplication, generated file re-import, output naming, and cooldown expiry.
+
 ## [3.3.0] — 2026-12-07
 
 ### Fixed

@@ -1,30 +1,32 @@
 # Zyre Proxy Scraper & Checker
 
-Free public proxies change every day. Most lists give you a million IPs that
-don't work, in formats nobody's tools can read directly. Zyre fixes both:
-scrapes **260+ live sources**, filters junk with protocol-aware validation,
-checks each candidate against multiple judges, and writes the working set in
-formats ready for whatever you run next.
+Free public proxies change every day. Most lists contain unstable endpoints
+and inconsistent formats. Zyre scrapes **262 distinct source endpoints**
+(235 default + 27 optional), preserves protocol metadata, removes duplicates
+within each protocol, checks candidates with protocol-specific handshakes, and
+exports the working set.
 
 ![preview](preview.gif)
 
-**Latest:** `v3.3.0` · Windows one-file EXE in
+**Latest:** `v3.3.1` · Windows one-file EXE in
 [Releases](https://github.com/beatzip/proxy-scraper-checker/releases)
 
 ---
 
 ## What it does
 
-1. **Pulls** proxies from 260+ APIs and GitHub raw lists (HTTP, HTTPS,
-   SOCKS4, SOCKS5 — with auth where supported).
-2. **Validates candidates** — real public IPs only (no private/reserved),
-   unique dedup, protocol-aware port filters (e.g. rejects port-80 noise
-   labeled as SOCKS5).
-3. **Checks** each proxy through multi-sample latency tests against several
-   judges; optional TCP prefilter for huge lists.
+1. **Pulls** proxies from 262 distinct APIs, GitHub raw lists, and HTML sources
+   (HTTP/HTTPS, SOCKS4, SOCKS5 — with auth where supported).
+2. **Classifies candidates** from explicit URL schemes and JSON protocol
+   metadata. Plain `IP:PORT` rows inherit the source's declared protocol;
+   port numbers are never treated as proof of a protocol.
+3. **Deduplicates** candidates within each protocol, validates public IPv4
+   addresses, then checks each proxy with the corresponding protocol
+   handshake and multi-sample requests against several judges.
 4. **(Optional)** tags working proxies with country and anonymity
    (transparent / anonymous / elite).
-5. **Writes** `txt`, `txt-url`, `json`, or `csv` locally.
+5. **Writes** `txt`, `txt-url`, `json`, `csv`, or scheme-preserving `combined`
+   exports locally.
 
 Nothing is stored on a server. The tool only queries public endpoints and
 writes files on your machine.
@@ -35,9 +37,10 @@ writes files on your machine.
 
 | Area | Change |
 |------|--------|
-| **Sources** | Expanded to **~266** `Source` entries: FusionProxies, maximilianfeix, proxio-io, proxy-free, ProxMint, ProxyWing, HProxy API, stormsia, Vann-Dev, Spys/Geonode/ProxyScrape and many GitHub lists |
-| **Parsing** | Site-specific parsers + `_valid_ip` / `_port_ok_for_protocol` so scrape output is real `ip:port`, not junk digit strings |
-| **Counting** | Unique progress counter (no more “500k” when the file has ~120k unique lines) |
+| **Sources** | 262 distinct configured endpoints; added MADEVAL, Dahono, Litport, ProxyScraper and GProxyNet feeds, and separated Geonode by protocol |
+| **Parsing** | URL schemes and JSON protocol metadata retained; untagged rows inherit the source's protocol, with no port-number guessing |
+| **Deduplication** | Duplicate `(IP, port, credentials)` entries collapse within each protocol across all sources |
+| **Output** | Raw scrape files are named `scraped_*`; checked files are `working_*`; generated protocol-specific filenames retain their protocol when re-imported |
 | **Checker** | Faster async path, high concurrency (1000+), soft→hard workflow friendly |
 | **Windows** | Proactor/`WinError 10054` noise suppressed; PyInstaller package layout fixed (`proxy_scraper` import) |
 | **CI** | Python 3.9 dropped where runners lack it; ruff/mypy cleanups; build workflow for Windows EXE |
@@ -101,8 +104,9 @@ python main.py --non-interactive
 # Strict latency, high concurrency, URL form
 python main.py --non-interactive --preset ultimate --concurrency 1000 -f txt-url
 
-# Scrape only (raw unique list, no check)
+# Scrape only (raw candidates, not checked for reachability)
 python main.py --non-interactive --scrape-only -f txt
+# creates scraped_http_*.txt, scraped_socks4_*.txt, scraped_socks5_*.txt
 
 # Re-check an existing list
 python main.py working_http.txt --non-interactive --preset balanced --concurrency 1000
@@ -118,7 +122,7 @@ ZyreProxyScraper.exe --non-interactive --preset ultimate --concurrency 1000 -f t
 ZyreProxyScraper.exe working_socks5.txt --non-interactive --preset balanced --concurrency 1000
 ```
 
-Show version (must match the release tag, e.g. **3.3.0**):
+Show version (must match the release tag, e.g. **3.3.1**):
 
 ```bash
 python main.py --version
@@ -149,10 +153,20 @@ asyncio.run(main())
 
 | Format    | Example |
 |-----------|---------|
-| `txt`     | `1.2.3.4:8080` |
-| `txt-url` | `socks5h://user:pass@5.6.7.8:1080` |
-| `json`    | metadata + latency / country when enabled |
-| `csv`     | tabular export |
+| `txt`     | `1.2.3.4:8080`; one file per protocol |
+| `txt-url` | `socks5h://user:pass@5.6.7.8:1080`; scheme included |
+| `json`    | metadata + protocol + latency / country when enabled |
+| `csv`     | tabular export with protocol column |
+| `combined` | one mixed file with explicit URL schemes (protocol identity retained) |
+
+`--scrape` writes `scraped_*` candidate files and does **not** validate that
+they are reachable. The full scrape-and-check pipeline writes `working_*`
+files only for candidates that passed validation. The wizard's empty protocol
+selection means all three protocols. When re-importing this tool's generated
+`working_<protocol>_*` or `scraped_<protocol>_*` files, the filename preserves
+the protocol even when all protocols are selected. Arbitrary plain `IP:PORT`
+files do not contain protocol information and must be interpreted according to
+the selected protocol(s).
 
 ---
 
@@ -176,14 +190,16 @@ python main.py --preset balanced --concurrency 500 --timeout 4 --retries 3
 
 ## Where the proxies come from
 
-**~266** configured sources (HTTP / SOCKS4 / SOCKS5), including:
+**262 distinct source endpoints** (235 default + 27 optional; exact duplicate
+URL/protocol registrations removed), including:
 
 - **APIs** — ProxyScrape v2/v4, Geonode, Proxifly, HProxy, ProxMint, ProxyWing, OpenProxyList, proxy-list.download, …
-- **GitHub raw** — TheSpeedX, monosans, FusionProxies, proxio-io, maximilianfeix / proxy-scraper.de, proxy-free, stormsia, Vann-Dev, clarketm, hookzof, databay-labs, hproxy-com, and many others
+- **GitHub raw** — TheSpeedX, monosans, FusionProxies, proxio-io, MADEVAL, Dahono, Litport, ProxyScraper, GProxyNet, maximilianfeix / proxy-scraper.de, proxy-free, stormsia, Vann-Dev, clarketm, hookzof, databay-labs, hproxy-com, and many others
 - **Classic list sites** — free-proxy-list.net, sslproxies, us-proxy, socks-proxy, Spys.one (where parsers apply)
 
-Source health is tracked in `sources_health.json`; repeated failures are
-auto-skipped on later runs.
+Source health is tracked in `sources_health.json`; after five consecutive
+failures a source is temporarily skipped for one hour, then retried so a
+temporarily unavailable feed can recover automatically.
 
 ---
 

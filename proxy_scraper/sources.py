@@ -121,9 +121,17 @@ _HTTP_SOURCES: Final[tuple[Source, ...]] = (
     Source("https://api.openproxylist.xyz/https.txt", Protocol.HTTP),
     Source("https://api.openproxylist.xyz/socks4.txt", Protocol.SOCKS4),
     Source("https://api.openproxylist.xyz/socks5.txt", Protocol.SOCKS5),
-    Source("https://proxylist.geonode.com/api/proxy-list?limit=500&page=1&sort_by=lastChecked&sort_type=desc", Protocol.HTTP, notes="geonode json"),
-    Source("https://proxylist.geonode.com/api/proxy-list?limit=500&page=2&sort_by=lastChecked&sort_type=desc", Protocol.HTTP),
-    Source("https://proxylist.geonode.com/api/proxy-list?limit=500&page=3&sort_by=lastChecked&sort_type=desc", Protocol.HTTP),
+    # Geonode paginated API. The protocol filter is essential: the unfiltered
+    # response is multi-protocol and must never be labelled HTTP wholesale.
+    Source("https://proxylist.geonode.com/api/proxy-list?limit=500&page=1&sort_by=lastChecked&sort_type=desc&protocols=http", Protocol.HTTP, notes="geonode JSON HTTP"),
+    Source("https://proxylist.geonode.com/api/proxy-list?limit=500&page=2&sort_by=lastChecked&sort_type=desc&protocols=http", Protocol.HTTP),
+    Source("https://proxylist.geonode.com/api/proxy-list?limit=500&page=3&sort_by=lastChecked&sort_type=desc&protocols=http", Protocol.HTTP),
+    Source("https://proxylist.geonode.com/api/proxy-list?limit=500&page=1&sort_by=lastChecked&sort_type=desc&protocols=socks4", Protocol.SOCKS4, notes="geonode JSON SOCKS4"),
+    Source("https://proxylist.geonode.com/api/proxy-list?limit=500&page=2&sort_by=lastChecked&sort_type=desc&protocols=socks4", Protocol.SOCKS4),
+    Source("https://proxylist.geonode.com/api/proxy-list?limit=500&page=3&sort_by=lastChecked&sort_type=desc&protocols=socks4", Protocol.SOCKS4),
+    Source("https://proxylist.geonode.com/api/proxy-list?limit=500&page=1&sort_by=lastChecked&sort_type=desc&protocols=socks5", Protocol.SOCKS5, notes="geonode JSON SOCKS5"),
+    Source("https://proxylist.geonode.com/api/proxy-list?limit=500&page=2&sort_by=lastChecked&sort_type=desc&protocols=socks5", Protocol.SOCKS5),
+    Source("https://proxylist.geonode.com/api/proxy-list?limit=500&page=3&sort_by=lastChecked&sort_type=desc&protocols=socks5", Protocol.SOCKS5),
     Source("https://imtaqin.id/api/proxies", Protocol.HTTP),
     Source("http://pubproxy.com/api/proxy?limit=20&format=txt", Protocol.HTTP),
 
@@ -344,6 +352,33 @@ _HTTP_SOURCES: Final[tuple[Source, ...]] = (
     Source("https://raw.githubusercontent.com/yemixzy/proxy-list/main/proxies/socks4.txt", Protocol.SOCKS4),
     Source("https://raw.githubusercontent.com/yemixzy/proxy-list/main/proxies/socks5.txt", Protocol.SOCKS5),
 
+    # ----- Additional independent feeds (verified catalog entries, Dec 2026) -----
+    # MADEVAL: daily rebuilt, format-clean lists with per-protocol files.
+    Source("https://raw.githubusercontent.com/MADEVAL/free-proxy-list/main/http.txt", Protocol.HTTP, notes="MADEVAL daily list"),
+    Source("https://raw.githubusercontent.com/MADEVAL/free-proxy-list/main/socks4.txt", Protocol.SOCKS4, notes="MADEVAL daily list"),
+    Source("https://raw.githubusercontent.com/MADEVAL/free-proxy-list/main/socks5.txt", Protocol.SOCKS5, notes="MADEVAL daily list"),
+
+    # Dahono: separately published HTTP, HTTPS-capable HTTP, SOCKS4 and SOCKS5.
+    Source("https://raw.githubusercontent.com/Dahono-com/free-proxy-list/main/proxies/http.txt", Protocol.HTTP, notes="Dahono, periodically live-tested"),
+    Source("https://raw.githubusercontent.com/Dahono-com/free-proxy-list/main/proxies/https.txt", Protocol.HTTP, notes="Dahono HTTPS-capable HTTP"),
+    Source("https://raw.githubusercontent.com/Dahono-com/free-proxy-list/main/proxies/socks4.txt", Protocol.SOCKS4, notes="Dahono, periodically live-tested"),
+    Source("https://raw.githubusercontent.com/Dahono-com/free-proxy-list/main/proxies/socks5.txt", Protocol.SOCKS5, notes="Dahono, periodically live-tested"),
+
+    # Litport: live branch is refreshed frequently; protocol-specific feeds.
+    Source("https://raw.githubusercontent.com/litportnet/free-proxy-list/live/proxies/http.txt", Protocol.HTTP, notes="Litport live feed"),
+    Source("https://raw.githubusercontent.com/litportnet/free-proxy-list/live/proxies/socks4.txt", Protocol.SOCKS4, notes="Litport live feed"),
+    Source("https://raw.githubusercontent.com/litportnet/free-proxy-list/live/proxies/socks5.txt", Protocol.SOCKS5, notes="Litport live feed"),
+
+    # ProxyScraper: community-maintained, periodically refreshed lists.
+    Source("https://raw.githubusercontent.com/ProxyScraper/ProxyScraper/main/http.txt", Protocol.HTTP, notes="ProxyScraper community feed"),
+    Source("https://raw.githubusercontent.com/ProxyScraper/ProxyScraper/main/sock4.txt", Protocol.SOCKS4, notes="ProxyScraper community feed"),
+    Source("https://raw.githubusercontent.com/ProxyScraper/ProxyScraper/main/sock5.txt", Protocol.SOCKS5, notes="ProxyScraper community feed"),
+
+    # GProxyNet: small, separately published protocol samples refreshed regularly.
+    Source("https://raw.githubusercontent.com/gproxynet/free-proxy-list/main/http.txt", Protocol.HTTP, notes="GProxyNet verified sample"),
+    Source("https://raw.githubusercontent.com/gproxynet/free-proxy-list/main/socks4.txt", Protocol.SOCKS4, notes="GProxyNet verified sample"),
+    Source("https://raw.githubusercontent.com/gproxynet/free-proxy-list/main/socks5.txt", Protocol.SOCKS5, notes="GProxyNet verified sample"),
+
     # ----- Country-specific (opt-in via --extra-sources) -----
     Source("https://proxy5.net/free-proxy/iran", Protocol.HTTP, notes="country-specific: Iran"),
     Source("https://proxy5.net/free-proxy/china", Protocol.HTTP, notes="country-specific: China"),
@@ -391,13 +426,27 @@ _EXTRA_SOURCES: Final[tuple[Source, ...]] = (
 
     # --- Other HTML sources ---
     Source("https://free.geonix.com/en/", Protocol.HTTP, notes="geonix"),
-    Source("https://www.live-socks.net/", Protocol.SOCKS4, notes="live-socks"),
-    Source("https://www.live-socks.net/", Protocol.SOCKS5, notes="live-socks"),
     Source("https://advanced.name/freeproxy", Protocol.HTTP, notes="advanced.name"),
 )
 
-# All sources combined (extra ones are opt-in).
-ALL_SOURCES: Final[tuple[Source, ...]] = _HTTP_SOURCES + _EXTRA_SOURCES
+def _unique_source_entries(sources: Iterable[Source]) -> tuple[Source, ...]:
+    """Return unique source endpoints without allowing protocol collisions."""
+    seen: set[tuple[str, Protocol]] = set()
+    unique: list[Source] = []
+    for source in sources:
+        key = (source.url, source.protocol)
+        if key not in seen:
+            seen.add(key)
+            unique.append(source)
+    return tuple(unique)
+
+
+# All sources combined (extra ones are opt-in), with duplicate catalog rows
+# removed once at import time. The same URL assigned to different protocols
+# remains a distinct record only if explicitly intended.
+ALL_SOURCES: Final[tuple[Source, ...]] = _unique_source_entries(
+    _HTTP_SOURCES + _EXTRA_SOURCES
+)
 
 
 def sources_for(protocols: Iterable[Protocol], *, include_extra: bool = False) -> tuple[Source, ...]:
@@ -407,7 +456,7 @@ def sources_for(protocols: Iterable[Protocol], *, include_extra: bool = False) -
     twice when it was listed more than once in the catalog.
     """
     wanted = set(protocols)
-    pool = ALL_SOURCES if include_extra else _HTTP_SOURCES
+    pool = ALL_SOURCES if include_extra else _unique_source_entries(_HTTP_SOURCES)
     seen: set[tuple[str, Protocol]] = set()
     out: list[Source] = []
     for s in pool:
@@ -435,6 +484,9 @@ def sources_by_protocol(
 # ---------------------------------------------------------------------------
 
 
+SOURCE_FAILURE_COOLDOWN_SECONDS: Final[int] = 60 * 60
+
+
 @dataclass
 class SourceHealth:
     """Rollup of success/failure history for a single source."""
@@ -454,8 +506,13 @@ class SourceHealth:
 
     @property
     def is_stale(self) -> bool:
-        # Auto-skip after 5 consecutive failures.
-        return self.consecutive_failures >= 5
+        # Temporarily cool down a dead source after repeated failures. A source
+        # can recover, so it must be retried after the cooldown rather than
+        # being excluded forever by persistent health state.
+        return (
+            self.consecutive_failures >= 5
+            and time.time() - self.last_failure_ts < SOURCE_FAILURE_COOLDOWN_SECONDS
+        )
 
     def record_success(self, *, count: int) -> None:
         self.successes += 1

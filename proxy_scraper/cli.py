@@ -23,8 +23,8 @@ from . import __version__
 from .checker import CheckResult, check_all, enrich_results
 from .config import Config
 from .filter import filter_targets, targets_by_names
-from .output import write_all
-from .parser import Proxy, parse_file
+from .output import write_all, write_scraped
+from .parser import Proxy, parse, parse_by_protocol
 from .protocols import ALL_PROTOCOLS, Protocol
 from .sources import SourceHealthBook, sources_by_protocol
 from .ui import (
@@ -183,7 +183,6 @@ async def _do_scrape(
 
     sources = tuple(src for srcs in by_proto.values() for src in srcs)
 
-    from .parser import parse as parse_payload
     from .scraper import _pick_headers, build_session_kwargs
     from .sources import Source
 
@@ -214,15 +213,22 @@ async def _do_scrape(
                     ) as resp:
                         if resp.status == 200:
                             text = await resp.text(errors="ignore")
-                            parsed = parse_payload(
+                            parsed_by_protocol = parse_by_protocol(
                                 text,
-                                expected=source.protocol,
+                                default_protocol=source.protocol,
                                 source_url=source.url,
                             )
-                            if parsed:
+                            accepted = {
+                                protocol: proxies
+                                for protocol, proxies in parsed_by_protocol.items()
+                                if protocol in out and proxies
+                            }
+                            parsed_count = sum(len(proxies) for proxies in accepted.values())
+                            if parsed_count:
                                 async with out_lock:
-                                    out[source.protocol].update(parsed)
-                                health.record_success(source, count=len(parsed))
+                                    for protocol, proxies in accepted.items():
+                                        out[protocol].update(proxies)
+                                health.record_success(source, count=parsed_count)
                             else:
                                 health.record_failure(source)
                         else:
@@ -401,14 +407,53 @@ async def _do_check(
 # ---------------------------------------------------------------------------
 
 def _parse_input_file(path: Path, types: list[Protocol]) -> dict[Protocol, set[Proxy]]:
-    """Parse a plain ``ip:port`` file and assign all types to each proxy."""
-    proxies = parse_file(str(path))
-    if not proxies:
+    """Parse a proxy file without re-labelling known protocol-specific files.
+
+    Files emitted by this application use names such as ``working_socks5_*``
+    and ``scraped_http_*``. Their plain ``ip:port`` rows inherit that protocol
+    even when the wizard's default selection is all protocols. For arbitrary
+    user files, explicit URL/JSON protocol tags are preserved; untagged rows
+    retain the legacy behavior of being assigned to the selected protocols.
+    """
+    try:
+        text = path.read_text(encoding="utf-8", errors="ignore")
+    except OSError as exc:
+        console.print(f"[red]Cannot read {path}: {exc}[/red]")
+        return {}
+
+    if not text.strip():
         console.print(f"[red]No proxies found in {path}.[/red]")
         return {}
-    out: dict[Protocol, set[Proxy]] = {}
-    for proto in types:
-        out[proto] = set(proxies)
+
+    # Only infer the protocol from our own stable output filename convention.
+    inferred: Protocol | None = None
+    parts = path.stem.lower().split("_")
+    if len(parts) >= 2 and parts[0] in {"working", "scraped"}:
+        try:
+            inferred = Protocol.parse(parts[1])
+        except ValueError:
+            pass
+
+    if inferred is not None:
+        parsed = parse_by_protocol(text, default_protocol=inferred)
+        out = {p: proxies for p, proxies in parsed.items() if p in types and proxies}
+    else:
+        # Explicit schemes / JSON metadata are authoritative. Bare rows in an
+        # arbitrary file do not carry a protocol, so preserve the previous
+        # behavior and assign only those untagged candidates to selected types.
+        tagged = parse_by_protocol(text)
+        explicitly_tagged = set().union(*tagged.values()) if tagged else set()
+        untagged = parse(text) - explicitly_tagged
+        out: dict[Protocol, set[Proxy]] = {
+            p: set(tagged.get(p, set())) for p in types if tagged.get(p)
+        }
+        if untagged:
+            for proto in types:
+                out.setdefault(proto, set()).update(untagged)
+
+    if not any(out.values()):
+        console.print(f"[red]No proxies for selected protocol(s) found in {path}.[/red]")
+        return {}
     return out
 
 
@@ -432,15 +477,7 @@ async def cmd_scrape(args: argparse.Namespace) -> int:
         console.print("[red]No proxies scraped. Exiting.[/red]")
         return 1
     formats = args.output_format or ["txt"]
-    written = write_all(
-        (
-            CheckResult(proxy=p, protocol=proto, ok=True)
-            for proto, items in out.items()
-            for p in items
-        ),
-        formats=formats,
-        out_dir=args.out_dir,
-    )
+    written = write_scraped(out, formats=formats, out_dir=args.out_dir)
     console.print()
     if written:
         console.print(f"  [bold {GREEN}]Saved:[/] " + ", ".join(str(p) for p in written))

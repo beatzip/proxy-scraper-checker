@@ -128,185 +128,22 @@ def _valid_ip(ip: str) -> bool:
     )
 
 
-# Ports that almost never appear on real SOCKS endpoints (HTTP-ish noise).
-_HTTPISH_PORTS: frozenset[int] = frozenset(
-    {
-        80,
-        81,
-        443,
-        8000,
-        8001,
-        8008,
-        8080,
-        8081,
-        8082,
-        8083,
-        8084,
-        8085,
-        8086,
-        8087,
-        8088,
-        8089,
-        8090,
-        8091,
-        8118,
-        8123,
-        8181,
-        8443,
-        8880,
-        8881,
-        8888,
-        8889,
-        8899,
-        9000,
-        9001,
-        9002,
-        9090,
-        9091,
-        9200,
-        9443,
-        3124,
-        3125,
-        3126,
-        3127,
-        3128,
-        3129,
-        3130,
-        8009,
-        8010,
-        999,
-        9999,
-        312,
-        800,
-        888,
-        811,
-    }
-)
+def _sanitize(proxy: Proxy) -> Proxy | None:
+    """Validate and canonicalize a proxy endpoint without guessing its protocol.
 
-# Well-known service / non-proxy ports — never keep these on SOCKS lists.
-_BLOCKED_SERVICE_PORTS: frozenset[int] = frozenset(
-    {
-        20,
-        21,
-        22,
-        23,
-        25,
-        53,
-        110,
-        111,
-        119,
-        135,
-        139,
-        143,
-        161,
-        389,
-        445,
-        465,
-        587,
-        993,
-        995,
-        1433,
-        1521,
-        2049,
-        3306,
-        3389,
-        5432,
-        5900,
-        6379,
-        11211,
-        27017,
-    }
-)
-
-# Ports typical for SOCKS4/5 free lists (allowlist boost — always kept if not blocked).
-_SOCKSISH_PORTS: frozenset[int] = frozenset(
-    {
-        1080,
-        1081,
-        1082,
-        1083,
-        1084,
-        1085,
-        1086,
-        1087,
-        1088,
-        1089,
-        1090,
-        4145,
-        4153,
-        5678,
-        7777,
-        9050,
-        9051,
-        9052,
-        9053,
-        10800,
-        10801,
-        10808,
-        10809,
-        10818,
-        10080,
-        11080,
-        6666,
-        6667,
-        7302,
-        1337,
-        6969,
-        31337,
-        42000,
-        62000,
-        7890,
-        2080,
-        2010,
-        2022,
-        10000,
-        10001,
-        20000,
-        20001,
-        40000,
-        50000,
-        60000,
-        8989,
-        1078,
-        1079,
-        2362,
-        45554,
-        45791,
-    }
-)
-
-
-def _port_ok_for_protocol(port: int, expected: Protocol | None) -> bool:
-    """Heuristic port filter by protocol bucket to cut cross-contamination.
-
-    SOCKS (strict):
-      - reject HTTP-ish ports, well-known service ports, and privileged <1024
-      - always keep known SOCKS-ish ports
-      - other high ports (>=1024) still allowed (many real SOCKS listen there)
-
-    HTTP:
-      - reject pure SOCKS-ish ports that are not also HTTP-ish
+    Proxy protocols are identified by an explicit scheme / structured metadata,
+    or by the protocol-specific source from which an untagged IP:port was read.
+    Port numbers are deliberately not used as protocol evidence.
     """
-    if expected is None:
-        return True
-    if expected in (Protocol.SOCKS4, Protocol.SOCKS5):
-        # Reject HTTP-ish, service, and privileged ports; keep the rest.
-        return not (
-            port in _HTTPISH_PORTS
-            or port in _BLOCKED_SERVICE_PORTS
-            or port < 1024
-        )
-    if expected == Protocol.HTTP:
-        return not (port in _SOCKSISH_PORTS and port not in _HTTPISH_PORTS)
-    return True
-
-
-def _sanitize(proxy: Proxy, expected: Protocol | None) -> Proxy | None:
     if not _valid_ip(proxy.ip) or not _valid_port(proxy.port):
         return None
-    if not _port_ok_for_protocol(proxy.port, expected):
-        return None
-    return proxy
+    canonical_ip = str(IPv4Address(proxy.ip))
+    return Proxy(
+        ip=canonical_ip,
+        port=proxy.port,
+        user=proxy.user.strip(),
+        passwd=proxy.passwd.strip(),
+    )
 
 
 def _from_url_form(text: str) -> Iterator[Proxy]:
@@ -382,54 +219,261 @@ def _from_structured(text: str) -> Iterator[Proxy] | None:
     return iter(out) if out else iter([])
 
 
+
+def _protocol_values(raw: object) -> list[Protocol]:
+    """Normalize protocol metadata returned by JSON APIs."""
+    if raw is None:
+        return []
+    values: list[object]
+    if isinstance(raw, (list, tuple, set)):
+        values = list(raw)
+    elif isinstance(raw, str):
+        values = [v for v in re.split(r"[,;/|\s]+", raw.strip()) if v]
+    else:
+        return []
+
+    protocols: list[Protocol] = []
+    for value in values:
+        if not isinstance(value, str):
+            continue
+        try:
+            protocol = Protocol.parse(value)
+        except ValueError:
+            continue
+        if protocol not in protocols:
+            protocols.append(protocol)
+    return protocols
+
+
+def _structured_protocol_entries(
+    text: str,
+) -> tuple[dict[Protocol, set[Proxy]], list[Proxy]] | None:
+    """Parse JSON, preserving protocol metadata instead of flattening it away.
+
+    Returns (explicitly-tagged entries, untagged entries), or ``None`` when the
+    payload is not a recognized JSON proxy list.
+    """
+    try:
+        payload = json.loads(text)
+    except (json.JSONDecodeError, ValueError):
+        return None
+
+    items: object
+    if isinstance(payload, dict):
+        items = (
+            payload.get("data")
+            or payload.get("proxies")
+            or payload.get("results")
+            or payload.get("list")
+        )
+        # Some providers publish protocol-keyed JSON objects.
+        if not isinstance(items, list):
+            grouped_items: list[dict] = []
+            for key in ("http", "https", "socks4", "socks5"):
+                value = payload.get(key)
+                if isinstance(value, list):
+                    grouped_items.extend(
+                        dict(item, protocol=key) if isinstance(item, dict) else {"proxy": item, "protocol": key}
+                        for item in value
+                    )
+            items = grouped_items if grouped_items else None
+    else:
+        items = payload
+
+    if not isinstance(items, list):
+        return None
+
+    tagged: dict[Protocol, set[Proxy]] = {p: set() for p in Protocol}
+    untagged: list[Proxy] = []
+
+    for item in items:
+        if isinstance(item, str):
+            # String entries can be either scheme://IP:PORT or bare IP:PORT.
+            tagged_urls = list(_tagged_url_entries(item))
+            if tagged_urls:
+                for protocol, proxy in tagged_urls:
+                    tagged[protocol].add(proxy)
+            else:
+                untagged.extend(_from_text(item))
+            continue
+        if not isinstance(item, dict):
+            continue
+
+        ip = item.get("ip") or item.get("ipAddress") or item.get("address") or item.get("host")
+        port = item.get("port") or item.get("portNumber")
+        if ip is None or port is None:
+            proxy_value = item.get("proxy") or item.get("addr") or item.get("url")
+            if isinstance(proxy_value, str):
+                tagged_urls = list(_tagged_url_entries(proxy_value))
+                if tagged_urls:
+                    for protocol, proxy in tagged_urls:
+                        tagged[protocol].add(proxy)
+                else:
+                    untagged.extend(_from_text(proxy_value))
+            continue
+
+        try:
+            port_i = int(port)
+        except (TypeError, ValueError):
+            continue
+        proxy = Proxy(
+            ip=str(ip).strip(),
+            port=port_i,
+            user=str(item.get("username") or item.get("user") or ""),
+            passwd=str(item.get("password") or item.get("pass") or ""),
+        )
+        protocols_raw = (
+            item.get("protocols")
+            or item.get("protocol")
+            or item.get("type")
+            or item.get("scheme")
+        )
+        protocols = _protocol_values(protocols_raw)
+        if protocols:
+            for protocol in protocols:
+                tagged[protocol].add(proxy)
+        else:
+            untagged.append(proxy)
+
+    return tagged, untagged
+
+
+def _tagged_url_entries(text: str) -> Iterator[tuple[Protocol, Proxy]]:
+    """Extract URL-form proxies while retaining their explicit protocol."""
+    for match in _URL_FORM.finditer(text):
+        try:
+            protocol = Protocol.parse(match.group("scheme"))
+        except ValueError:
+            continue
+        proxy = Proxy(
+            ip=match.group("host"),
+            port=int(match.group("port")),
+            user=match.group("user") or "",
+            passwd=match.group("pass") or "",
+        )
+        yield protocol, proxy
+
+
+def _extract_candidates(
+    text: str, source_url: str | None = None
+) -> tuple[dict[Protocol, set[Proxy]], list[Proxy]]:
+    """Return tagged proxies separately from untagged IP:port candidates."""
+    tagged: dict[Protocol, set[Proxy]] = {p: set() for p in Protocol}
+    structured = _structured_protocol_entries(text)
+    if structured is not None:
+        json_tagged, untagged = structured
+        for protocol, proxies in json_tagged.items():
+            tagged[protocol].update(proxies)
+        return tagged, untagged
+
+    # Remove explicit URL entries before the generic parser runs so they cannot
+    # be re-added without their scheme and accidentally inherit the source tag.
+    for protocol, proxy in _tagged_url_entries(text):
+        tagged[protocol].add(proxy)
+    untagged_text = _URL_FORM.sub(" ", text)
+
+    site_parser = _get_site_parser(source_url)
+    if site_parser is not None:
+        untagged = list(site_parser(untagged_text))
+        if not untagged:
+            untagged = list(_from_text(untagged_text))
+    else:
+        untagged = list(_from_text(untagged_text))
+    return tagged, untagged
+
+
+def parse_by_protocol(
+    text: str,
+    *,
+    default_protocol: Protocol | None = None,
+    source_url: str | None = None,
+) -> dict[Protocol, set[Proxy]]:
+    """Parse a payload into protocol-specific buckets.
+
+    Explicit URL schemes and JSON protocol fields always win. Untagged IP:PORT
+    rows are assigned only to the protocol declared by their source. If neither
+    explicit metadata nor a source protocol exists, the row is not guessed.
+    """
+    if not text:
+        return {}
+
+    tagged, untagged = _extract_candidates(text, source_url)
+    out: dict[Protocol, set[Proxy]] = {p: set() for p in Protocol}
+
+    for protocol, proxies in tagged.items():
+        for proxy in proxies:
+            cleaned = _sanitize(proxy)
+            if cleaned is not None:
+                out[protocol].add(cleaned)
+
+    if default_protocol is not None:
+        for proxy in untagged:
+            cleaned = _sanitize(proxy)
+            if cleaned is not None:
+                out[default_protocol].add(cleaned)
+
+    return {protocol: proxies for protocol, proxies in out.items() if proxies}
+
 def _from_text(text: str) -> Iterator[Proxy]:
     """Parse proxy entries from free text by extracting every plausible IP:port."""
-    seen: set[tuple[str, int]] = set()
+    seen: set[Proxy] = set()
 
-    # Strategy 1: full URL forms (most precise)
-    for p in _from_url_form(text):
-        key = (p.ip, p.port)
-        if key not in seen:
-            seen.add(key)
-            yield p
+    # Strategy 1: full URL forms (most precise). Credentials are part of the
+    # normalized record, so different auth tuples are not collapsed together.
+    for proxy in _from_url_form(text):
+        if proxy not in seen:
+            seen.add(proxy)
+            yield proxy
 
     # Strategy 2: ip:port:user:pass per line
     for line in text.splitlines():
         line = line.strip().strip("'\"")
-        m = _IPV4_PORT_AUTH.match(line)
-        if not m:
+        match = _IPV4_PORT_AUTH.match(line)
+        if not match:
             continue
-        ip, port = m.group("ip"), int(m.group("port"))
-        if _valid_port(port) and _valid_ip(ip) and (ip, port) not in seen:
-            seen.add((ip, port))
-            yield Proxy(ip=ip, port=port, user=m.group("user"), passwd=m.group("pass"))
+        proxy = Proxy(
+            ip=match.group("ip"),
+            port=int(match.group("port")),
+            user=match.group("user"),
+            passwd=match.group("pass"),
+        )
+        if _valid_port(proxy.port) and _valid_ip(proxy.ip) and proxy not in seen:
+            seen.add(proxy)
+            yield proxy
 
     # Strategy 3: bare ip:port per token
-    for token in re.split(r"[\s,;\[\](){}<>'\"]+", text):
-        token = token.strip()
+    for token in re.split(r"[\s,;\[\](){}<>\"]+", text):
+        token = token.strip("'")
         if not token:
             continue
-        m = _IPV4_PORT.match(token)
-        if not m:
+        if _IPV4_PORT_AUTH.match(token):
             continue
-        ip, port = m.group("ip"), int(m.group("port"))
-        if _valid_port(port) and _valid_ip(ip) and (ip, port) not in seen:
-            seen.add((ip, port))
-            yield Proxy(ip=ip, port=port)
+        match = _IPV4_PORT.match(token)
+        if not match:
+            continue
+        proxy = Proxy(ip=match.group("ip"), port=int(match.group("port")))
+        if _valid_port(proxy.port) and _valid_ip(proxy.ip) and proxy not in seen:
+            seen.add(proxy)
+            yield proxy
 
     # Strategy 4: free-text extraction (URLs, HTML, log lines) — last resort.
     # Reject year-like and other numbers that are almost never proxy ports.
-    _JUNK_PORTS = frozenset(
+    junk_ports = frozenset(
         {200, 300, 400, 500, 600, 1000, 1024}
         | set(range(1900, 2100))  # years
     )
-    for m in _FREE_IP_PORT.finditer(text):
-        ip, port = m.group("ip"), int(m.group("port"))
-        if port in _JUNK_PORTS:
+    free_text = "\n".join(
+        " " if _IPV4_PORT_AUTH.match(line.strip().strip("'\"")) else line
+        for line in text.splitlines()
+    )
+    for match in _FREE_IP_PORT.finditer(free_text):
+        ip, port = match.group("ip"), int(match.group("port"))
+        proxy = Proxy(ip=ip, port=port)
+        if port in junk_ports:
             continue
-        if _valid_port(port) and _valid_ip(ip) and (ip, port) not in seen:
-            seen.add((ip, port))
-            yield Proxy(ip=ip, port=port)
+        if _valid_port(port) and _valid_ip(ip) and proxy not in seen:
+            seen.add(proxy)
+            yield proxy
 
 
 # ---------------------------------------------------------------------------
@@ -487,7 +531,6 @@ def _parse_spys(text: str) -> Iterator[Proxy]:
 def _parse_hidemy(text: str) -> Iterator[Proxy]:
     """Hidemy.name / hide.mn — clean tables; avoid full free-text (too much junk)."""
     yield from _parse_html_table(text)
-    yield from _from_url_form(text)
     # tight ip:port only
     for m in re.finditer(
         r"(?P<ip>(?:\d{1,3}\.){3}\d{1,3})\s*:\s*(?P<port>\d{2,5})\b", text
@@ -500,29 +543,27 @@ def _parse_hidemy(text: str) -> Iterator[Proxy]:
 def _parse_freeproxy_world(text: str) -> Iterator[Proxy]:
     """freeproxy.world — standard HTML table."""
     yield from _parse_html_table(text)
-    yield from _from_url_form(text)
 
 
 def _parse_proxydb(text: str) -> Iterator[Proxy]:
     """proxydb.net — table layout."""
     yield from _parse_html_table(text)
-    yield from _from_url_form(text)
 
 
 def _parse_proxynova(text: str) -> Iterator[Proxy]:
     """proxynova.com — table layout."""
     yield from _parse_html_table(text)
-    yield from _from_url_form(text)
 
 
 def _parse_geonode(text: str) -> Iterator[Proxy]:
-    """Geonode API returns JSON; fall back to text just in case."""
-    structured = _from_structured(text)
-    if structured is not None:
-        items = list(structured)
-        if items:
-            yield from items
-            return
+    """Geonode API returns JSON; retain candidates from all tagged buckets."""
+    grouped = _structured_protocol_entries(text)
+    if grouped is not None:
+        tagged, untagged = grouped
+        for proxies in tagged.values():
+            yield from proxies
+        yield from untagged
+        return
     yield from _from_text(text)
 
 
@@ -563,51 +604,35 @@ def parse(
     expected: Protocol | None = None,
     source_url: str | None = None,
 ) -> set[Proxy]:
-    """Parse a raw source payload into a deduplicated set of ``Proxy``.
+    """Parse proxies, optionally selecting a protocol.
 
-    Tries structured (JSON) parsing first, then site-specific HTML parsers
-    (when ``source_url`` is provided), then falls back to generic text extraction.
+    When ``expected`` is supplied, explicit scheme / JSON protocol metadata is
+    enforced. Untagged IP:PORT entries inherit ``expected`` as the source's
+    declared protocol. No port-number heuristic is used.
 
-    Always drops private/reserved IPs and applies protocol-aware port filters
-    when ``expected`` is set (SOCKS sources lose :80/:8080 noise, HTTP sources
-    lose pure :1080/:9050 SOCKS noise).
+    Without ``expected``, all explicitly tagged proxies and untagged candidates
+    are returned for backwards compatibility with generic file parsing.
     """
     if not text:
         return set()
 
-    raw: list[Proxy] = []
+    if expected is not None:
+        return parse_by_protocol(
+            text, default_protocol=expected, source_url=source_url
+        ).get(expected, set())
 
-    # 1. JSON first (many modern APIs)
-    structured = _from_structured(text)
-    if structured is not None:
-        items = list(structured)
-        raw = items or list(_from_text(text))
-    else:
-        # 2. Site-specific parser
-        site_parser = _get_site_parser(source_url)
-        if site_parser is not None:
-            items = list(site_parser(text))
-            raw = items or list(_from_text(text))
-        else:
-            # 3. Generic free-text / HTML fallback
-            raw = list(_from_text(text))
-
+    tagged, untagged = _extract_candidates(text, source_url)
     out: set[Proxy] = set()
-    for p in raw:
-        cleaned = _sanitize(p, expected)
+    for proxies in tagged.values():
+        for proxy in proxies:
+            cleaned = _sanitize(proxy)
+            if cleaned is not None:
+                out.add(cleaned)
+    for proxy in untagged:
+        cleaned = _sanitize(proxy)
         if cleaned is not None:
             out.add(cleaned)
     return out
-
-
-def _filter_by_protocol(
-    items: Iterable[Proxy], expected: Protocol | None
-) -> set[Proxy]:
-    """Filter items that explicitly tag an incompatible protocol.
-
-    Currently a pass-through; kept for future enrichment.
-    """
-    return set(items)
 
 
 def parse_file(path: str, *, expected: Protocol | None = None) -> set[Proxy]:
