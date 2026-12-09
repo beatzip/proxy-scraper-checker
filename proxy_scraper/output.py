@@ -46,7 +46,7 @@ def write_txt(
     for proto, addrs in bucket.items():
         if not addrs:
             continue
-        path = _today_name(f"working_{proto.label.lower()}", "txt", out_dir)
+        path = _today_name(f"working_{proto.file_stem}", "txt", out_dir)
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("\n".join(sorted(set(addrs))) + "\n", encoding="utf-8")
         out.append(path)
@@ -70,7 +70,7 @@ def write_txt_url(
     for proto, urls in bucket.items():
         if not urls:
             continue
-        path = _today_name(f"working_{proto.label.lower()}_url", "txt", out_dir)
+        path = _today_name(f"working_{proto.file_stem}_url", "txt", out_dir)
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("\n".join(sorted(set(urls))) + "\n", encoding="utf-8")
         out.append(path)
@@ -107,7 +107,7 @@ def write_csv(
         writer = csv.DictWriter(fh, fieldnames=fieldnames, extrasaction="ignore")
         writer.writeheader()
         for row in rows:
-            row["protocol"] = row["protocol"]  # keep as string
+            row["protocol"] = row["protocol"]
             writer.writerow(row)
     return [path]
 
@@ -125,19 +125,13 @@ def write_combined(
     return [path]
 
 
-
 def write_scraped(
     proxies_by_protocol: Mapping[Protocol, set[Proxy]],
     *,
     formats: list[str],
     out_dir: Path | None = None,
 ) -> list[Path]:
-    """Write unvalidated scrape results with filenames that cannot imply they work.
-
-    Unlike ``write_all`` (which accepts successful CheckResult objects), this
-    writer clearly marks raw candidates as ``scraped_*`` and preserves protocol
-    information in mixed exports.
-    """
+    """Write unvalidated scrape results with filenames that cannot imply they work."""
     written: list[Path] = []
     rows = [
         (protocol, proxy)
@@ -207,13 +201,13 @@ def write_scraped(
             written.append(path)
     return written
 
+
 def _addr_line(p: Proxy) -> str:
     if p.has_auth:
         return f"{p.user}:{p.passwd}@{p.ip}:{p.port}"
     return f"{p.ip}:{p.port}"
 
 
-# Format registry — used by the CLI to map user-friendly names to writers.
 WRITERS = {
     "txt": write_txt,
     "txt-url": write_txt_url,
