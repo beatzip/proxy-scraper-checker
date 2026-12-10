@@ -44,10 +44,49 @@ from .utils import raise_fd_limit_windows
 # ---------------------------------------------------------------------------
 
 PRESETS = {
-    "ultimate":  dict(timeout=3.0, max_latency_ms=1500.0, retries=1, concurrency=400),
-    "balanced":  dict(timeout=6.0, max_latency_ms=3500.0, retries=2, concurrency=300),
-    "recommended": dict(timeout=8.0, max_latency_ms=6000.0, retries=3, concurrency=250),
-    "catch-all": dict(timeout=15.0, max_latency_ms=12000.0, retries=3, concurrency=150),
+    # speed-first: 1 sample, high concurrency (wizard "FAST")
+    "fast": dict(
+        timeout=2.0,
+        max_latency_ms=2000.0,
+        retries=1,
+        concurrency=800,
+        fast=True,
+        tcp_prefilter=True,
+    ),
+    # strict latency / fewer retries
+    "ultimate": dict(
+        timeout=2.5,
+        max_latency_ms=1200.0,
+        retries=1,
+        concurrency=600,
+        fast=False,
+        tcp_prefilter=True,
+    ),
+    # default trade-off
+    "balanced": dict(
+        timeout=5.0,
+        max_latency_ms=3000.0,
+        retries=2,
+        concurrency=400,
+        fast=False,
+        tcp_prefilter=True,
+    ),
+    "recommended": dict(
+        timeout=7.0,
+        max_latency_ms=5000.0,
+        retries=2,
+        concurrency=300,
+        fast=False,
+        tcp_prefilter=True,
+    ),
+    "catch-all": dict(
+        timeout=12.0,
+        max_latency_ms=10000.0,
+        retries=3,
+        concurrency=200,
+        fast=False,
+        tcp_prefilter=True,
+    ),
 }
 
 
@@ -139,13 +178,44 @@ def _resolve_command(args: argparse.Namespace) -> str:
 
 
 def _apply_preset(args: argparse.Namespace) -> dict:
-    preset = PRESETS[args.preset]
+    """Merge CLI overrides onto the chosen preset (including fast / tcp flags)."""
+    if getattr(args, "preset", None) in PRESETS:
+        preset = dict(PRESETS[args.preset])
+    else:
+        # wizard "custom" or unknown
+        preset = {
+            "timeout": 8.0,
+            "max_latency_ms": 5000.0,
+            "retries": 2,
+            "concurrency": 300,
+            "fast": False,
+            "tcp_prefilter": True,
+        }
+        if args.timeout is not None:
+            preset["timeout"] = args.timeout
+        if args.max_latency is not None:
+            preset["max_latency_ms"] = args.max_latency
+        if args.retries is not None:
+            preset["retries"] = args.retries
+        if args.concurrency is not None:
+            preset["concurrency"] = args.concurrency
+
+    # CLI --fast forces on; otherwise take preset default
+    fast = bool(preset.get("fast", False)) or bool(getattr(args, "fast", False))
+    # tcp_prefilter: BooleanOptionalAction default True; preset can set
+    tcp = preset.get("tcp_prefilter", True)
+    if hasattr(args, "tcp_prefilter") and args.tcp_prefilter is not None:
+        tcp = bool(args.tcp_prefilter)
+
     return {
         "timeout": args.timeout if args.timeout is not None else preset["timeout"],
         "max_latency_ms": args.max_latency if args.max_latency is not None else preset["max_latency_ms"],
         "retries": args.retries if args.retries is not None else preset["retries"],
         "concurrency": args.concurrency if args.concurrency is not None else preset["concurrency"],
+        "fast": fast,
+        "tcp_prefilter": tcp,
     }
+
 
 
 def _select_protocols(args: argparse.Namespace) -> list[Protocol]:
@@ -484,11 +554,17 @@ async def cmd_scrape(args: argparse.Namespace) -> int:
     return 0
 
 
-def _check_flags(args: argparse.Namespace) -> dict:
+def _check_flags(args: argparse.Namespace, preset: dict | None = None) -> dict:
+    """Flags for _do_check from merged preset + CLI."""
+    preset = preset or {}
+    fast = bool(preset.get("fast", False)) or bool(getattr(args, "fast", False))
+    tcp = preset.get("tcp_prefilter", True)
+    if hasattr(args, "tcp_prefilter") and args.tcp_prefilter is not None:
+        tcp = bool(args.tcp_prefilter)
     return dict(
-        fast=bool(getattr(args, "fast", False)),
-        tcp_prefilter_enabled=bool(getattr(args, "tcp_prefilter", False)),
-        tcp_concurrency=int(getattr(args, "tcp_concurrency", 2000) or 2000),
+        fast=fast,
+        tcp_prefilter_enabled=bool(tcp),
+        tcp_concurrency=int(getattr(args, "tcp_concurrency", 3000) or 3000),
     )
 
 
@@ -499,7 +575,7 @@ async def cmd_check(args: argparse.Namespace) -> int:
     cfg = Config.load(args.config)
     protocols = _select_protocols(args)
     preset = _apply_preset(args)
-    cflags = _check_flags(args)
+    cflags = _check_flags(args, preset)
 
     scraped = _parse_input_file(args.input_file, protocols)
     if not scraped:
@@ -528,7 +604,7 @@ async def cmd_run(args: argparse.Namespace) -> int:
     _apply_cli_overrides(cfg, args)
     protocols = _select_protocols(args)
     preset = _apply_preset(args)
-    cflags = _check_flags(args)
+    cflags = _check_flags(args, preset)
 
     scraped = await _do_scrape(protocols, cfg, include_extra=args.extra_sources)
     total = sum(len(v) for v in scraped.values())
