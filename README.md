@@ -8,7 +8,7 @@ exports the working set.
 
 ![preview](preview.gif)
 
-**Latest:** `v3.3.1` · Windows one-file EXE in
+**Latest:** `v3.3.3` · Windows one-file EXE in
 [Releases](https://github.com/beatzip/proxy-scraper-checker/releases)
 
 ---
