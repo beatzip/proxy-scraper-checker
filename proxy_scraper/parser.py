@@ -31,22 +31,10 @@ _URL_FORM = re.compile(
     r":(?P<port>\d{2,5})"
 )
 
-_HTTPISH_PORTS: frozenset[int] = frozenset(
-    {80, 81, 443, 8000, 8001, 8008, 8080, 8081, 8082, 8083, 8084, 8085, 8086, 8087, 8088, 8089,
-     8090, 8091, 8118, 8123, 8181, 8443, 8880, 8881, 8888, 8889, 8899, 9000, 9001, 9002, 9090,
-     9091, 9200, 9443, 3124, 3125, 3126, 3127, 3128, 3129, 3130, 8009, 8010, 999, 9999, 312, 800, 888, 811}
-)
 _BLOCKED_SERVICE_PORTS: frozenset[int] = frozenset(
     {20, 21, 22, 23, 25, 53, 110, 111, 119, 135, 139, 143, 161, 389, 445, 465, 587, 993, 995,
      1433, 1521, 2049, 3306, 3389, 5432, 5900, 6379, 11211, 27017}
 )
-_SOCKSISH_PORTS: frozenset[int] = frozenset(
-    {1080, 1081, 1082, 1083, 1084, 1085, 1086, 1087, 1088, 1089, 1090, 4145, 4153, 5678, 7777,
-     9050, 9051, 9052, 9053, 10800, 10801, 10808, 10809, 10818, 10080, 11080, 6666, 6667, 7302,
-     1337, 6969, 31337, 42000, 62000, 7890, 2080, 2010, 2022, 10000, 10001, 20000, 20001, 40000, 50000, 60000}
-)
-
-
 @dataclass(frozen=True, slots=True)
 class Proxy:
     ip: str
@@ -87,13 +75,8 @@ def _valid_ip(ip: str) -> bool:
 
 
 def _port_ok_for_protocol(port: int, expected: Protocol | None) -> bool:
-    if expected is None:
-        return True
-    if expected in (Protocol.SOCKS4, Protocol.SOCKS5):
-        return not (port in _HTTPISH_PORTS or port in _BLOCKED_SERVICE_PORTS or port < 1024)
-    if expected == Protocol.HTTP:
-        return not (port in _SOCKSISH_PORTS and port not in _HTTPISH_PORTS)
-    return True
+    """Drop ports of well-known non-proxy services. A port never implies a protocol."""
+    return expected is None or port not in _BLOCKED_SERVICE_PORTS
 
 
 def _sanitize(proxy: Proxy, expected: Protocol | None) -> Proxy | None:

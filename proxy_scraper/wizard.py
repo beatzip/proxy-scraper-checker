@@ -322,6 +322,7 @@ def wizard_to_namespace(plan: dict) -> argparse.Namespace:
     ns.fast = bool(vals.get("fast", False))
     ns.tcp_prefilter = bool(vals.get("tcp_prefilter", True))
     ns.tcp_concurrency = 3000
+    ns.filter_targets = plan["filter_targets"] if plan.get("use_filter") else None
     ns.input_file = plan["input_file"]
     ns.enrich = False
     ns.scrape = plan.get("action") == "scrape"

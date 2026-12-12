@@ -16,9 +16,9 @@ from proxy_scraper.protocols import Protocol
 from proxy_scraper.wizard import _prompt_protocols, run_wizard, wizard_to_namespace
 
 
-def _stub_prompts(monkeypatch, *, action="1", protocols="1,2,3", formats="1", preset="2", extra="n", filt="1"):
+def _stub_prompts(monkeypatch, *, action="1", protocols="1,2,3", formats="1", preset="3", filt="1"):
     """Replace all wizard prompt inputs with deterministic values."""
-    answers = iter([action, protocols, formats, preset, extra, filt, "y"])
+    answers = iter([action, protocols, formats, preset, filt, "y"])
     monkeypatch.setattr("rich.prompt.Prompt.ask", lambda *a, **k: next(answers))
     monkeypatch.setattr("rich.prompt.Confirm.ask", lambda *a, **k: next(answers))
     monkeypatch.setattr("rich.prompt.IntPrompt.ask", lambda *a, **k: 250)

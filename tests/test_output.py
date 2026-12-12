@@ -6,8 +6,15 @@ from pathlib import Path
 
 from proxy_scraper.anonymity import Anonymity
 from proxy_scraper.checker import CheckResult
-from proxy_scraper.output import write_combined, write_csv, write_json, write_scraped, write_txt, write_txt_url
-from proxy_scraper.parser import Proxy
+from proxy_scraper.output import (
+    write_combined,
+    write_csv,
+    write_json,
+    write_scraped,
+    write_txt,
+    write_txt_url,
+)
+from proxy_scraper.parser import Proxy, parse_by_protocol
 from proxy_scraper.protocols import Protocol
 
 
@@ -120,3 +127,22 @@ def test_combined_output_preserves_protocol_identity(tmp_path: Path) -> None:
     paths = write_combined(results, out_dir=tmp_path)
     lines = set(paths[0].read_text(encoding="utf-8").splitlines())
     assert lines == {"http://1.2.3.4:1080", "socks5h://1.2.3.4:1080"}
+
+
+def test_six_schemes_end_up_in_three_files(tmp_path: Path) -> None:
+    schemes = ("http", "https", "socks4", "socks4a", "socks5", "socks5h")
+    text = "\n".join(f"{s}://8.8.8.{i}:3000" for i, s in enumerate(schemes, 1))
+    results = [
+        CheckResult(proxy=proxy, protocol=protocol, ok=True)
+        for protocol, proxies in parse_by_protocol(text).items()
+        for proxy in proxies
+    ]
+    files = {
+        p.name.rsplit("_", 1)[0]: p.read_text(encoding="utf-8").split()
+        for p in write_txt(results, out_dir=tmp_path)
+    }
+    assert files == {
+        "working_http": ["8.8.8.1:3000", "8.8.8.2:3000"],
+        "working_socks4": ["8.8.8.3:3000", "8.8.8.4:3000"],
+        "working_socks5": ["8.8.8.5:3000", "8.8.8.6:3000"],
+    }

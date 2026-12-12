@@ -66,7 +66,9 @@ def build_session_kwargs(
         # SOCKS needs ProxyConnector from aiohttp-socks
         from aiohttp_socks import ProxyConnector
 
-        connector = ProxyConnector.from_url(proxy, limit=concurrency, rdns=True)
+        # aiohttp-socks knows neither "socks5h" nor "socks4a"; rdns=True means the same.
+        url = proxy.replace("socks5h://", "socks5://").replace("socks4a://", "socks4://")
+        connector = ProxyConnector.from_url(url, limit=concurrency, rdns=True)
         return connector, session_kwargs
 
     # Plain HTTP/HTTPS proxy — aiohttp supports this via the proxy= kwarg

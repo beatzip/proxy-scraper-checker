@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -37,7 +38,7 @@ from .ui import (
     console,
     summary_table,
 )
-from .utils import raise_fd_limit_windows
+from .utils import raise_fd_limit
 
 # ---------------------------------------------------------------------------
 # Quality presets — exposed as CLI choices for ``--preset``.
@@ -154,8 +155,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--tcp-prefilter",
-        action="store_true",
-        help="TCP connect pre-filter before full proxy check (drops dead ports cheaply).",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="TCP connect pre-filter before the full check (presets enable it).",
     )
     parser.add_argument(
         "--tcp-concurrency",
@@ -375,6 +377,7 @@ async def _do_check(
         fast=fast,
         tcp_prefilter_enabled=tcp_prefilter_enabled,
         tcp_concurrency=tcp_concurrency,
+        max_latency_ms=max_latency_ms,
     )
 
     if not show_dashboard:
@@ -388,9 +391,14 @@ async def _do_check(
             **check_kwargs,
         )
 
-    import sys as _sys
-    use_tui = _sys.stderr.isatty() and show_dashboard
-    if use_tui:
+    working = 0
+    checked = 0
+
+    def on_result(result: CheckResult) -> None:
+        nonlocal working
+        working += result.ok
+
+    if sys.stderr.isatty():
         from .ui import RichTuiRunner
 
         runner = RichTuiRunner(
@@ -401,75 +409,30 @@ async def _do_check(
         )
         runner.dashboard.set_phase("validating")
 
-        # Custom check_all call with progress events feeding the TUI.
-        async def check_with_events():
-            from .checker import check_all as _check_all
+        def on_tui_progress(done: int, _total: int) -> None:
+            runner.dashboard.update(checked=done, working=working)
 
-            def on_update(done: int, _total: int) -> None:
-                runner.dashboard.update(
-                    checked=done,
-                    working=runner.dashboard._working,
-                )
-
-            out = await _check_all(
-                scraped,
-                progress_cb=on_update,
-                **check_kwargs,
+        async def check_with_events() -> list[CheckResult]:
+            results = await check_all(
+                scraped, progress_cb=on_tui_progress, result_cb=on_result, **check_kwargs
             )
-            results = list(out)
-            runner.dashboard.update(
-                checked=len(results),
-                working=sum(1 for r in results if r.ok),
-            )
-            runner.dashboard.record_event("ok", f"validation complete ({len(results)} results)")
+            runner.dashboard.record_event("ok", f"validation complete ({working} working)")
             return results
 
         return await runner.drive(check_with_events())
 
     # Plain-ASCII path (CI / piped / non-TTY capture)
-
-    dashboard = SimpleDashboard(
-        total=len(flat),
-        label=label,
-        threads=concurrency,
-    )
+    dashboard = SimpleDashboard(total=len(flat), label=label, threads=concurrency)
     dashboard.start()
 
-    # Run check in background; dashboard reads from a shared results list
-    # in the foreground loop. No Live, no cursor-up escape codes.
-    results: list[CheckResult] = []
+    def on_progress(done: int, _total: int) -> None:
+        nonlocal checked
+        checked = done
+        dashboard.update(checked=checked, working=working)
 
-    async def run_check() -> list[CheckResult]:
-        nonlocal results
-        out = await check_all(
-            scraped,
-            progress_cb=None,
-            **check_kwargs,
-        )
-        results = out
-        return out
-
-    task = asyncio.create_task(run_check())
-
-    # Poll while the check runs; update the dashboard with the latest counts.
-    while not task.done():
-        ok_count = sum(1 for r in results if r.ok)
-        dashboard.update(checked=len(results), working=ok_count)
-        await asyncio.sleep(0.1)
-    results = await task
-    dashboard.update(checked=len(results), working=sum(1 for r in results if r.ok))
-
-    # Apply latency filter (the checker used 2-sample; now enforce max).
-    filtered = []
-    for r in results:
-        if not r.ok:
-            continue
-        if r.latency_ms > max_latency_ms:
-            continue
-        filtered.append(r)
-
-    dashboard.finish(total_working=len(filtered))
-    return filtered
+    results = await check_all(scraped, progress_cb=on_progress, result_cb=on_result, **check_kwargs)
+    dashboard.finish(total_working=working)
+    return results
 
 
 # ---------------------------------------------------------------------------
@@ -499,10 +462,8 @@ def _parse_input_file(path: Path, types: list[Protocol]) -> dict[Protocol, set[P
     inferred: Protocol | None = None
     parts = path.stem.lower().split("_")
     if len(parts) >= 2 and parts[0] in {"working", "scraped"}:
-        try:
+        with contextlib.suppress(ValueError):
             inferred = Protocol.parse(parts[1])
-        except ValueError:
-            pass
 
     if inferred is not None:
         parsed = parse_by_protocol(text, default_protocol=inferred)
@@ -514,9 +475,7 @@ def _parse_input_file(path: Path, types: list[Protocol]) -> dict[Protocol, set[P
         tagged = parse_by_protocol(text)
         explicitly_tagged = set().union(*tagged.values()) if tagged else set()
         untagged = parse(text) - explicitly_tagged
-        out: dict[Protocol, set[Proxy]] = {
-            p: set(tagged.get(p, set())) for p in types if tagged.get(p)
-        }
+        out = {p: set(tagged.get(p, set())) for p in types if tagged.get(p)}
         if untagged:
             for proto in types:
                 out.setdefault(proto, set()).update(untagged)
@@ -568,6 +527,17 @@ def _check_flags(args: argparse.Namespace, preset: dict | None = None) -> dict:
     )
 
 
+async def _enrich(
+    results: list[CheckResult], cfg: Config, args: argparse.Namespace
+) -> list[CheckResult]:
+    force = getattr(args, "enrich", False)
+    anonymity = force or cfg.enrichment.anonymity
+    geo = force or cfg.enrichment.geo
+    if not (anonymity or geo):
+        return results
+    return await enrich_results(results, anonymity=anonymity, geo=geo)
+
+
 async def cmd_check(args: argparse.Namespace) -> int:
     if not args.input_file or not args.input_file.exists():
         console.print(f"[red]Input file not found: {args.input_file}[/red]")
@@ -581,17 +551,10 @@ async def cmd_check(args: argparse.Namespace) -> int:
     if not scraped:
         return 1
 
-    if cfg.enrichment.anonymity or cfg.enrichment.geo or getattr(args, "enrich", False):
-        results = await _do_check(
-            scraped, preset, show_dashboard=not args.non_interactive, **cflags
-        )
-        results = await enrich_results(
-            results, anonymity=cfg.enrichment.anonymity, geo=cfg.enrichment.geo
-        )
-    else:
-        results = await _do_check(
-            scraped, preset, show_dashboard=not args.non_interactive, **cflags
-        )
+    results = await _do_check(
+        scraped, preset, show_dashboard=not args.non_interactive, **cflags
+    )
+    results = await _enrich(results, cfg, args)
 
     formats = args.output_format or ["txt"]
     written = write_all(results, formats=formats, out_dir=args.out_dir)
@@ -621,21 +584,17 @@ async def cmd_run(args: argparse.Namespace) -> int:
     console.print(scrape_summary)
     console.print()
 
-    if cfg.enrichment.anonymity or cfg.enrichment.geo:
-        results = await _do_check(
-            scraped, preset, show_dashboard=not args.non_interactive, **cflags
-        )
-        results = await enrich_results(
-            results, anonymity=cfg.enrichment.anonymity, geo=cfg.enrichment.geo
-        )
-    else:
-        results = await _do_check(
-            scraped, preset, show_dashboard=not args.non_interactive, **cflags
-        )
+    results = await _do_check(
+        scraped, preset, show_dashboard=not args.non_interactive, **cflags
+    )
+    results = await _enrich(results, cfg, args)
 
-    # Target filter
-    if cfg.filter.enabled and cfg.filter.targets:
-        results = await _apply_target_filter(results, cfg.filter.targets, timeout=cfg.filter.timeout)
+    # Target filter: the wizard's choice wins over config.toml
+    targets = getattr(args, "filter_targets", None)
+    if targets is None:
+        targets = cfg.filter.targets if cfg.filter.enabled else []
+    if targets:
+        results = await _apply_target_filter(results, targets, timeout=cfg.filter.timeout)
 
     formats = args.output_format or ["txt"]
     written = write_all(results, formats=formats, out_dir=args.out_dir)
@@ -727,7 +686,7 @@ def _silence_proactor_noise(loop: asyncio.AbstractEventLoop) -> None:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    raise_fd_limit_windows()
+    raise_fd_limit()
     parser = build_parser()
     args = parser.parse_args(argv)
     if args.no_color:
@@ -751,7 +710,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             console.print(f"[{MUTED}]Goodbye.[/{MUTED}]")
             return 0
         # Overlay wizard choices onto the parsed args.
+        upstream = args.proxy
         args = wizard_to_namespace(plan)
+        args.proxy = upstream
         cmd = plan["action"]
         # Wizard already showed its own header — don't print the banner twice.
         args.timeout = plan["preset_values"]["timeout"]
