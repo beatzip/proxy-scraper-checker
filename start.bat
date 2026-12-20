@@ -15,4 +15,5 @@ if errorlevel 1 (
 )
 
 %PY% main.py %*
+pause
 endlocal

@@ -326,6 +326,7 @@ def run_wizard(console: Console, *, default_out_dir: Path | None = None) -> dict
         action = ("run", "scrape", "check")[choice]
         if action in ("run", "scrape"):
             _ask_protocols_and_formats(console, state)
+            _line(console, state)
         if action == "check":
             path = _prompt_input_file(console)
             if path is None:
