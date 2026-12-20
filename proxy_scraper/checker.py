@@ -259,6 +259,7 @@ async def _check_proxy(
     judge_offset: int = 0,
     reject_ips: set[str] | None = None,
     shared_session: aiohttp.ClientSession | None = None,
+    require_https: bool = False,
 ) -> CheckResult:
     samples: list[float] = []
     own_session = shared_session is None
@@ -298,9 +299,11 @@ async def _check_proxy(
     if not samples:
         return CheckResult(proxy=proxy, protocol=protocol, ok=False)
 
-    https_budget = max(1.0, deadline - time.monotonic())
-    if not await _verify_https(
-        proxy, protocol, timeout=min(HTTPS_TIMEOUT, https_budget), session=session, reject_ips=reject_ips
+    # Strict HTTPS is opt-in: as a default gate it rejected nearly every free
+    # proxy (most only speak plain HTTP), so runs ended with empty output.
+    # When requested it gets its own full budget, not the scraps of `timeout`.
+    if require_https and not await _verify_https(
+        proxy, protocol, timeout=HTTPS_TIMEOUT, session=session, reject_ips=reject_ips
     ):
         return CheckResult(proxy=proxy, protocol=protocol, ok=False, samples_ms=tuple(samples))
 
@@ -426,6 +429,7 @@ async def check_all(
     progress_cb: Callable[[int, int], None] | None = None,
     on_result: Callable[[CheckResult], None] | None = None,
     reject_ips: set[str] | None = None,
+    require_https: bool = False,
 ) -> list[CheckResult]:
     work: list[tuple[Proxy, Protocol]] = []
     for proto, items in proxies.items():
@@ -451,6 +455,7 @@ async def check_all(
             judge_offset=index,
             reject_ips=reject,
             shared_session=shared if protocol == Protocol.HTTP else None,
+            require_https=require_https,
         )
 
     try:

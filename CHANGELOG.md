@@ -3,6 +3,18 @@
 All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Fixed
+- Runs ended with an empty `results.jsonl` and no `working_*.txt`. Since 3.4.4
+  every proxy had to pass a verified HTTPS request, and in the ULTIMATE preset
+  that request got about 1 second. Most free proxies speak plain HTTP only, so
+  nearly all were dropped. The HTTPS check is now off by default; pass
+  `--require-https` for the strict mode. In strict mode the HTTPS request gets
+  its own 4 second budget instead of what is left of the check timeout.
+- `__version__` still said 3.4.5, so the banner and `--version` could not tell
+  3.4.5 (142 sources) from 3.4.6 (214 sources). It now says 3.4.6.
+
 ## [3.4.6] - 2026-12-19
 
 ### Fixed

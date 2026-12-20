@@ -93,6 +93,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--retries", type=int, help="Override preset retries.")
     parser.add_argument("--concurrency", type=int, help="Override concurrency.")
     parser.add_argument(
+        "--require-https",
+        action="store_true",
+        help="Also drop proxies that cannot tunnel HTTPS (strict, far fewer results).",
+    )
+    parser.add_argument(
         "--output-format",
         "-f",
         action="append",
@@ -153,6 +158,7 @@ def _apply_preset(args: argparse.Namespace, cfg: Config | None = None) -> dict:
             out[preset_key] = getattr(cfg.checker, preset_key)
         else:
             out[preset_key] = preset[preset_key]
+    out["require_https"] = bool(getattr(args, "require_https", False))
     return out
 
 
@@ -229,6 +235,7 @@ async def _do_check(
     max_latency_ms = preset_args["max_latency_ms"]
     retries = preset_args["retries"]
     concurrency = preset_args["concurrency"]
+    require_https = preset_args.get("require_https", False)
 
     flat: list[tuple[Proxy, Protocol]] = [(p, proto) for proto in sorted(scraped) for p in scraped[proto]]
     if not flat:
@@ -262,6 +269,7 @@ async def _do_check(
             retries=retries,
             progress_cb=_on_update,
             on_result=on_result,
+            require_https=require_https,
         )
         return _ok_within_latency(headless_results, max_latency_ms)
 
@@ -298,6 +306,7 @@ async def _do_check(
                 retries=retries,
                 progress_cb=on_update,
                 on_result=on_ok,
+                require_https=require_https,
             )
             tui_results = _ok_within_latency(out, max_latency_ms)
             runner.dashboard.update(
@@ -335,6 +344,7 @@ async def _do_check(
             timeout=timeout,
             retries=retries,
             on_result=on_ok,
+            require_https=require_https,
         )
         results = out
         return out
