@@ -8,17 +8,19 @@ import time
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from ipaddress import ip_address, ip_network
-from typing import Callable, TypeVar
+from typing import Any, Callable, TypeVar
 
 import aiohttp
+from aiohttp_socks import ProxyConnectionError as SocksConnectionError
 from aiohttp_socks import ProxyConnector
 from aiohttp_socks import ProxyError as SocksProxyError
+from aiohttp_socks import ProxyTimeoutError as SocksTimeoutError
 
 from .anonymity import Anonymity, classify_anonymity
 from .geo import lookup_countries
 from .parser import Proxy
 from .protocols import Protocol
-from .utils import proxy_url
+from .utils import call_callback, fd_budget, gather_settled, proxy_url, raise_first
 
 JUDGES: tuple[str, ...] = (
     "http://api.ipify.org",
@@ -67,6 +69,12 @@ HTTPS_TIMEOUT: float = 4.0
 INF = float("inf")
 T = TypeVar("T")
 
+# aiohttp-socks raises three unrelated exception types: a failed handshake
+# (ProxyError), a proxy that cannot be connected to (ProxyConnectionError) and
+# a proxy that is too slow (ProxyTimeoutError). Each one only means "this
+# proxy is dead", so all three are listed in every ``except`` that waits on a
+# proxy (as literal names: a variable there cannot be type-checked).
+
 _OWN_IP_URLS: tuple[str, ...] = (
     "http://api.ipify.org",
     "http://checkip.amazonaws.com",
@@ -99,7 +107,7 @@ async def own_ips(*, timeout: float = 5.0, refresh: bool = False) -> set[str]:
                 raw = await resp.read()
                 if _is_ip(raw):
                     found.add(raw.decode("ascii", "ignore").strip())
-        except (asyncio.TimeoutError, aiohttp.ClientError, SocksProxyError, OSError, ValueError):
+        except (asyncio.TimeoutError, aiohttp.ClientError, SocksProxyError, SocksConnectionError, SocksTimeoutError, OSError, ValueError):
             continue
     if found:
         _own_ips = found
@@ -196,7 +204,7 @@ async def _sample_judge(
                 return INF
             if _is_cdn_ip(answer):
                 return INF
-    except (asyncio.TimeoutError, aiohttp.ClientError, SocksProxyError, OSError, ValueError):
+    except (asyncio.TimeoutError, aiohttp.ClientError, SocksProxyError, SocksConnectionError, SocksTimeoutError, OSError, ValueError):
         return INF
     finally:
         if own_session:
@@ -243,7 +251,7 @@ async def _verify_https(
             if reject_ips and answer in reject_ips:
                 return False
             return not _is_cdn_ip(answer)
-    except (asyncio.TimeoutError, aiohttp.ClientError, SocksProxyError, OSError, ValueError):
+    except (asyncio.TimeoutError, aiohttp.ClientError, SocksProxyError, SocksConnectionError, SocksTimeoutError, OSError, ValueError):
         return False
     finally:
         if own_session:
@@ -292,20 +300,22 @@ async def _check_proxy(
                 if elapsed == INF:
                     break
                 samples.append(elapsed)
+
+        if not samples:
+            return CheckResult(proxy=proxy, protocol=protocol, ok=False)
+
+        # Strict HTTPS is opt-in: as a default gate it rejected nearly every free
+        # proxy (most only speak plain HTTP), so runs ended with empty output.
+        # When requested it gets its own full budget, not the scraps of `timeout`.
+        # It runs inside the ``try`` so that a proxy-owned session is still open
+        # for it; only a session we created ourselves is closed here.
+        if require_https and not await _verify_https(
+            proxy, protocol, timeout=HTTPS_TIMEOUT, session=session, reject_ips=reject_ips
+        ):
+            return CheckResult(proxy=proxy, protocol=protocol, ok=False, samples_ms=tuple(samples))
     finally:
         if own_session:
             await session.close()
-
-    if not samples:
-        return CheckResult(proxy=proxy, protocol=protocol, ok=False)
-
-    # Strict HTTPS is opt-in: as a default gate it rejected nearly every free
-    # proxy (most only speak plain HTTP), so runs ended with empty output.
-    # When requested it gets its own full budget, not the scraps of `timeout`.
-    if require_https and not await _verify_https(
-        proxy, protocol, timeout=HTTPS_TIMEOUT, session=session, reject_ips=reject_ips
-    ):
-        return CheckResult(proxy=proxy, protocol=protocol, ok=False, samples_ms=tuple(samples))
 
     best = min(samples)
     worst = max(samples)
@@ -332,7 +342,15 @@ async def _run_pool(
     concurrency: int,
     progress_cb: Callable[[int, int], None] | None = None,
     on_result: Callable[[T], None] | None = None,
+    on_error: Callable[[Any, BaseException], None] | None = None,
 ) -> list:
+    """Run ``handler`` over ``items`` with a bounded set of workers.
+
+    With ``on_error`` set, a handler that raises is reported for that one
+    item and the other items are still processed; without it the first
+    failure is raised once every worker has stopped. A writer or progress
+    callback that raises always stops the pool (see ``CallbackError``).
+    """
     if not items:
         return []
     total = len(items)
@@ -342,7 +360,9 @@ async def _run_pool(
     results: list = []
     lock = asyncio.Lock()
     completed = 0
-    worker_count = max(1, min(concurrency, total))
+    # Each worker holds sockets open, so never ask for more of them than the
+    # process has file descriptors to spare.
+    worker_count = max(1, min(concurrency, total, fd_budget()))
 
     async def worker(index: int) -> None:
         nonlocal completed
@@ -351,17 +371,29 @@ async def _run_pool(
                 item = queue.get_nowait()
             except asyncio.QueueEmpty:
                 return
-            result = await handler(item, index)
+            try:
+                result = await handler(item, index)
+            except Exception as exc:
+                if on_error is None:
+                    raise
+                async with lock:
+                    completed += 1
+                    on_error(item, exc)
+                    if progress_cb is not None:
+                        call_callback(progress_cb, completed, total)
+                queue.task_done()
+                continue
             async with lock:
                 results.append(result)
                 completed += 1
                 if on_result is not None:
-                    on_result(result)
+                    call_callback(on_result, result)
                 if progress_cb is not None:
-                    progress_cb(completed, total)
+                    call_callback(progress_cb, completed, total)
             queue.task_done()
 
-    await asyncio.gather(*(worker(i) for i in range(worker_count)))
+    outcomes = await gather_settled(asyncio.create_task(worker(i)) for i in range(worker_count))
+    raise_first(outcomes)
     return results
 
 
@@ -370,14 +402,19 @@ _RESET_CLOSE = struct.pack("hh", 1, 0)
 
 async def tcp_reachable(proxy: Proxy, timeout: float) -> bool:
     family = socket.AF_INET6 if ":" in proxy.ip else socket.AF_INET
-    sock = socket.socket(family, socket.SOCK_STREAM)
+    try:
+        sock = socket.socket(family, socket.SOCK_STREAM)
+    except OSError:
+        # No descriptor to test with. That says nothing about the proxy, so do
+        # not report its port as closed; the full check decides later.
+        return True
     sock.setblocking(False)
     with contextlib.suppress(OSError):
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, _RESET_CLOSE)
     loop = asyncio.get_running_loop()
     try:
         await asyncio.wait_for(loop.sock_connect(sock, (proxy.ip, proxy.port)), timeout)
-    except (OSError, asyncio.TimeoutError, ValueError, SocksProxyError):
+    except (OSError, asyncio.TimeoutError, ValueError, SocksProxyError, SocksConnectionError, SocksTimeoutError):
         return False
     finally:
         with contextlib.suppress(OSError):
@@ -391,6 +428,7 @@ async def prefilter(
     concurrency: int = 3000,
     timeout: float = 0.7,
     progress_cb: Callable[[int, int, int], None] | None = None,
+    on_error: Callable[[Any, BaseException], None] | None = None,
 ) -> dict[Protocol, set[Proxy]]:
     unique: dict[tuple[str, int], Proxy] = {}
     for items in proxies.values():
@@ -407,16 +445,19 @@ async def prefilter(
 
     async def handler(proxy: Proxy, _index: int) -> tuple[Proxy, bool]:
         nonlocal done
-        ok = await tcp_reachable(proxy, timeout)
+        try:
+            ok = await tcp_reachable(proxy, timeout)
+        except Exception as exc:
+            raise RuntimeError(f"port probe failed for {proxy.ip}:{proxy.port}: {exc}") from exc
         async with lock:
             done += 1
             if ok:
                 alive.add((proxy.ip, proxy.port))
             if progress_cb is not None:
-                progress_cb(done, total, len(alive))
+                call_callback(progress_cb, done, total, len(alive))
         return proxy, ok
 
-    await _run_pool(targets, handler, concurrency=concurrency)
+    await _run_pool(targets, handler, concurrency=concurrency, on_error=on_error)
     return {proto: {p for p in items if (p.ip, p.port) in alive} for proto, items in proxies.items()}
 
 
@@ -430,6 +471,7 @@ async def check_all(
     on_result: Callable[[CheckResult], None] | None = None,
     reject_ips: set[str] | None = None,
     require_https: bool = False,
+    on_error: Callable[[Any, BaseException], None] | None = None,
 ) -> list[CheckResult]:
     work: list[tuple[Proxy, Protocol]] = []
     for proto, items in proxies.items():
@@ -447,20 +489,30 @@ async def check_all(
 
     async def handler(item: tuple[Proxy, Protocol], index: int) -> CheckResult:
         proxy, protocol = item
-        return await _check_proxy(
-            proxy,
-            protocol,
-            timeout=timeout,
-            retries=retries,
-            judge_offset=index,
-            reject_ips=reject,
-            shared_session=shared if protocol == Protocol.HTTP else None,
-            require_https=require_https,
-        )
+        try:
+            return await _check_proxy(
+                proxy,
+                protocol,
+                timeout=timeout,
+                retries=retries,
+                judge_offset=index,
+                reject_ips=reject,
+                shared_session=shared if protocol == Protocol.HTTP else None,
+                require_https=require_https,
+            )
+        except Exception as exc:
+            # Dead proxies come back as ok=False; an exception here is a
+            # checker problem (session setup, a bug) and must be visible.
+            raise RuntimeError(f"check failed for {protocol.value}://{proxy}: {exc}") from exc
 
     try:
         return await _run_pool(
-            work, handler, concurrency=concurrency, progress_cb=progress_cb, on_result=on_result
+            work,
+            handler,
+            concurrency=concurrency,
+            progress_cb=progress_cb,
+            on_result=on_result,
+            on_error=on_error,
         )
     finally:
         if shared is not None:

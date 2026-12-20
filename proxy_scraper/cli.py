@@ -14,8 +14,10 @@ from __future__ import annotations
 import argparse
 import asyncio
 import sys
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
+
+from rich.markup import escape
 
 from . import __version__
 from .checker import CheckResult, check_all, enrich_results, prefilter
@@ -41,7 +43,7 @@ from .ui import (
     console,
     summary_table,
 )
-from .utils import raise_fd_limit_windows, run_async
+from .utils import raise_fd_limit_windows, run_async, where_raised
 
 # Quality presets - exposed as CLI choices for ``--preset``.
 
@@ -177,6 +179,41 @@ def _scrape_status_line(total_sources: int, protocols) -> str:
     return f"Downloading from {total_sources} {src_word} ({len(protocols)} {proto_word})"
 
 
+class _Problems:
+    """Per-item failures kept until the phase ends, then reported together.
+
+    A dead source or a proxy the checker choked on is not a reason to stop,
+    but it must not vanish either. ``where`` is the URL or address, ``reason``
+    says what went wrong.
+    """
+
+    SHOWN = 8
+
+    def __init__(self, singular: str, plural: str) -> None:
+        self.singular = singular
+        self.plural = plural
+        self.items: list[tuple[str | None, str]] = []
+
+    def add(self, where: str | None, reason: str) -> None:
+        self.items.append((where, reason))
+
+    @property
+    def count(self) -> int:
+        return len(self.items)
+
+    def report(self) -> None:
+        if not self.items:
+            return
+        unit = self.singular if self.count == 1 else self.plural
+        console.print(f"  [yellow]{self.count:,} {unit} could not be used:[/yellow]")
+        for where, reason in self.items[: self.SHOWN]:
+            prefix = f"{escape(where)}: " if where else ""
+            console.print(f"    {prefix}{escape(reason)}", style=MUTED)
+        hidden = self.count - self.SHOWN
+        if hidden > 0:
+            console.print(f"    ... and {hidden:,} more", style=MUTED)
+
+
 async def _do_scrape(
     protocols: list[Protocol],
     config: Config,
@@ -184,13 +221,14 @@ async def _do_scrape(
     reset_health: bool = False,
     providers: list[str] | None = None,
     on_source=None,
+    problems: _Problems | None = None,
 ) -> dict[Protocol, set[Proxy]]:
     sources = select_sources(protocols, selected=providers)
-    by_proto: dict[Protocol, list] = {p: [] for p in protocols}
-    for src in sources:
-        by_proto.setdefault(src.protocol, []).append(src)
     total_sources = len(sources)
     console.print(f"  [bold]{_scrape_status_line(total_sources, protocols)}[/bold]")
+    if not sources:
+        console.print("[red]No sources match these protocols and providers.[/red]")
+        return {p: set() for p in protocols}
 
     progress = SimpleProgress("Scraping", total_sources)
     progress.start()
@@ -202,6 +240,10 @@ async def _do_scrape(
     def on_progress(done: int, total: int, found: int) -> None:
         progress.update(done, extra=f"{found:,} proxies")
 
+    def on_error(source, reason: str, _exc) -> None:
+        if problems is not None:
+            problems.add(source.url if source is not None else "scraper", reason)
+
     scraped = await scrape(
         sources,
         concurrency=config.scraper.concurrency,
@@ -209,6 +251,7 @@ async def _do_scrape(
         health=health,
         progress_cb=on_progress,
         on_source=on_source,
+        on_error=on_error,
     )
     health.save()
 
@@ -224,12 +267,25 @@ async def _do_scrape(
     return out
 
 
+def _tally(results: list[CheckResult], max_latency_ms: float) -> dict[str, int]:
+    """Count why proxies were dropped so an empty run can explain itself."""
+    return {
+        "checked": len(results),
+        "working": sum(1 for r in results if r.ok and r.latency_ms <= max_latency_ms),
+        "no_answer": sum(1 for r in results if not r.samples_ms),
+        "rejected": sum(1 for r in results if r.samples_ms and not r.ok),
+        "too_slow": sum(1 for r in results if r.ok and r.latency_ms > max_latency_ms),
+    }
+
+
 async def _do_check(
     scraped: dict[Protocol, set[Proxy]],
     preset_args: dict,
     *,
     show_dashboard: bool = True,
     on_result=None,
+    on_error=None,
+    stats: dict[str, int] | None = None,
 ) -> list[CheckResult]:
     timeout = preset_args["timeout"]
     max_latency_ms = preset_args["max_latency_ms"]
@@ -238,8 +294,20 @@ async def _do_check(
     require_https = preset_args.get("require_https", False)
 
     flat: list[tuple[Proxy, Protocol]] = [(p, proto) for proto in sorted(scraped) for p in scraped[proto]]
+    stats = stats if stats is not None else {}
+    stats.update(
+        {"scraped": len(flat), "port_closed": 0, "checked": 0, "working": 0, "no_answer": 0, "rejected": 0, "too_slow": 0}
+    )
     if not flat:
         return []
+
+    def keep_within_limit(result: CheckResult) -> None:
+        # The live output (results.jsonl, working_<proto>.txt) takes what the
+        # final files take: a proxy that checked out within the latency limit.
+        # It used to take every proxy that answered, so results.jsonl could
+        # hold proxies that the summary and the working files left out.
+        if on_result is not None and result.ok and result.latency_ms <= max_latency_ms:
+            on_result(result)
 
     label = ", ".join(sorted(p.value for p in scraped))
     if preset_args.get("prefilter", True):
@@ -250,8 +318,12 @@ async def _do_check(
         def on_prefilter(done: int, _total: int, alive: int) -> None:
             pre.update(done, extra=f"{alive:,} reachable")
 
-        scraped = await prefilter(scraped, concurrency=3000, timeout=0.7, progress_cb=on_prefilter)
-        pre.finish(f"{sum(len(v) for v in scraped.values()):,} of {total_in:,} proxies have an open port")
+        scraped = await prefilter(
+            scraped, concurrency=3000, timeout=0.7, progress_cb=on_prefilter, on_error=on_error
+        )
+        reachable = sum(len(v) for v in scraped.values())
+        stats["port_closed"] = total_in - reachable
+        pre.finish(f"{reachable:,} of {total_in:,} proxies have an open port")
         flat = [(p, proto) for proto in sorted(scraped) for p in scraped[proto]]
         if not flat:
             return []
@@ -268,9 +340,11 @@ async def _do_check(
             timeout=timeout,
             retries=retries,
             progress_cb=_on_update,
-            on_result=on_result,
+            on_result=keep_within_limit,
             require_https=require_https,
+            on_error=on_error,
         )
+        stats.update(_tally(headless_results, max_latency_ms))
         return _ok_within_latency(headless_results, max_latency_ms)
 
     import sys as _sys
@@ -293,8 +367,7 @@ async def _do_check(
                 live["checked"] += 1
                 if result.ok and result.latency_ms <= max_latency_ms:
                     live["ok"] += 1
-                if on_result is not None:
-                    on_result(result)
+                keep_within_limit(result)
 
             def on_update(done: int, _total: int) -> None:
                 runner.dashboard.update(checked=done, working=live["ok"])
@@ -307,7 +380,9 @@ async def _do_check(
                 progress_cb=on_update,
                 on_result=on_ok,
                 require_https=require_https,
+                on_error=on_error,
             )
+            stats.update(_tally(out, max_latency_ms))
             tui_results = _ok_within_latency(out, max_latency_ms)
             runner.dashboard.update(
                 checked=len(out),
@@ -335,8 +410,7 @@ async def _do_check(
             live["checked"] += 1
             if result.ok and result.latency_ms <= max_latency_ms:
                 live["ok"] += 1
-            if on_result is not None:
-                on_result(result)
+            keep_within_limit(result)
 
         out = await check_all(
             scraped,
@@ -345,7 +419,9 @@ async def _do_check(
             retries=retries,
             on_result=on_ok,
             require_https=require_https,
+            on_error=on_error,
         )
+        stats.update(_tally(out, max_latency_ms))
         results = out
         return out
 
@@ -402,11 +478,36 @@ def _parse_input_file(path: Path, types: list[Protocol]) -> dict[Protocol, set[P
 # Command implementations.
 
 
+def _print_scrape_summary(scraped: dict[Protocol, set[Proxy]], protocols: list[Protocol]) -> None:
+    total = sum(len(v) for v in scraped.values())
+    console.print(
+        summary_table(
+            "Scrape Results",
+            ["Protocol", "Unique Proxies"],
+            [[proto.label, f"{len(scraped.get(proto, [])):,}"] for proto in protocols]
+            + [["[bold]TOTAL[/bold]", f"[bold {GREEN}]{total:,}[/]"]],
+        )
+    )
+    console.print()
+
+
+def _checker_problems() -> tuple[_Problems, Callable[[object, BaseException], None]]:
+    """A problems list plus the ``on_error`` hook the checker reports into."""
+    problems = _Problems("proxy", "proxies")
+
+    def on_error(_item: object, exc: BaseException) -> None:
+        # The checker's messages already name the proxy.
+        problems.add(None, f"{type(exc).__name__}: {exc}")
+
+    return problems, on_error
+
+
 async def cmd_scrape(args: argparse.Namespace) -> int:
     cfg = Config.load(args.config)
     protocols = _select_protocols(args)
     providers = _providers_from(args, cfg)
     formats, out_dir = _output_settings(args, cfg)
+    problems = _Problems("source", "sources")
     with RawWriter(out_dir) as raw:
         console.print(f"  live output: {raw.dir}")
         out = await _do_scrape(
@@ -414,21 +515,36 @@ async def cmd_scrape(args: argparse.Namespace) -> int:
             cfg,
             reset_health=getattr(args, "reset_health", False),
             providers=providers,
-            on_source=raw.add,
+            # The scraper hands over (source, proxies); the writer files by protocol.
+            on_source=raw.add_source,
+            problems=problems,
         )
-    total = sum(len(v) for v in out.values())
-    if total == 0:
-        console.print("[red]Nothing was scraped, stopping.[/red]")
-        return 1
-    written = write_all(
-        (CheckResult(proxy=p, protocol=proto, ok=True) for proto, items in out.items() for p in items),
-        formats=formats,
-        out_dir=raw.dir,
-    )
-    console.print()
-    if written:
-        console.print(f"  [bold {GREEN}]Saved:[/] " + ", ".join(str(p) for p in written))
+        problems.report()
+        total = sum(len(v) for v in out.values())
+        if total == 0:
+            _report_nothing_scraped(problems.count)
+            # Leave no empty run folder behind.
+            if not any(raw.dir.iterdir()):
+                raw.dir.rmdir()
+            return 1
+        _print_scrape_summary(out, protocols)
+        # The txt format is already on disk: raw_<proto>.txt was written line by
+        # line as the proxies arrived. Writing the same lines to a second file
+        # would only duplicate them, so just the other formats are added here.
+        written = raw.files() + write_all(
+            (CheckResult(proxy=p, protocol=proto, ok=True) for proto, items in out.items() for p in items),
+            formats=[fmt for fmt in formats if fmt != "txt"],
+            out_dir=raw.dir,
+        )
+    console.print(f"  [bold {GREEN}]Saved:[/] " + ", ".join(str(p) for p in written))
     return 0
+
+
+def _report_nothing_scraped(failed_sources: int) -> None:
+    if failed_sources:
+        console.print(f"[red]Nothing was scraped: all {failed_sources} sources failed, so no file was written.[/red]")
+    else:
+        console.print("[red]Nothing was scraped, so no file was written.[/red]")
 
 
 async def cmd_check(args: argparse.Namespace) -> int:
@@ -444,10 +560,17 @@ async def cmd_check(args: argparse.Namespace) -> int:
         return 1
 
     formats, out_dir = _output_settings(args, cfg)
+    problems, on_error = _checker_problems()
+    stats: dict[str, int] = {}
     with LiveWriter(out_dir, formats) as writer:
         console.print(f"  live output: {writer.dir}")
         results = await _do_check(
-            scraped, preset, show_dashboard=not args.non_interactive, on_result=writer.add
+            scraped,
+            preset,
+            show_dashboard=not args.non_interactive,
+            on_result=writer.add,
+            on_error=on_error,
+            stats=stats,
         )
         results = await _maybe_enrich(results, cfg, args)
 
@@ -456,8 +579,9 @@ async def cmd_check(args: argparse.Namespace) -> int:
             results = await _apply_target_filter(results, filter_targets, timeout=cfg.filter.timeout)
 
         written = write_all(results, formats=formats, out_dir=writer.dir)
-    _print_summary(results, written)
-    return 0
+    problems.report()
+    _print_summary(results, written, stats, live_count=writer.count)
+    return 0 if any(r.ok for r in results) else 1
 
 
 async def cmd_run(args: argparse.Namespace) -> int:
@@ -466,31 +590,34 @@ async def cmd_run(args: argparse.Namespace) -> int:
     preset = _apply_preset(args, cfg)
 
     providers = _providers_from(args, cfg)
+    problems = _Problems("source", "sources")
     scraped = await _do_scrape(
         protocols,
         cfg,
         reset_health=getattr(args, "reset_health", False),
         providers=providers,
+        problems=problems,
     )
+    problems.report()
     total = sum(len(v) for v in scraped.values())
     if total == 0:
-        console.print("[red]Nothing was scraped, stopping.[/red]")
+        _report_nothing_scraped(problems.count)
         return 1
 
-    scrape_summary = summary_table(
-        "Scrape Results",
-        ["Protocol", "Unique Proxies"],
-        [[proto.label, f"{len(scraped.get(proto, [])):,}"] for proto in protocols]
-        + [["[bold]TOTAL[/bold]", f"[bold {GREEN}]{total:,}[/]"]],
-    )
-    console.print(scrape_summary)
-    console.print()
+    _print_scrape_summary(scraped, protocols)
 
     formats, out_dir = _output_settings(args, cfg)
+    check_problems, on_error = _checker_problems()
+    stats: dict[str, int] = {}
     with LiveWriter(out_dir, formats) as writer:
         console.print(f"  live output: {writer.dir}")
         results = await _do_check(
-            scraped, preset, show_dashboard=not args.non_interactive, on_result=writer.add
+            scraped,
+            preset,
+            show_dashboard=not args.non_interactive,
+            on_result=writer.add,
+            on_error=on_error,
+            stats=stats,
         )
         results = await _maybe_enrich(results, cfg, args)
 
@@ -499,8 +626,9 @@ async def cmd_run(args: argparse.Namespace) -> int:
             results = await _apply_target_filter(results, filter_targets, timeout=cfg.filter.timeout)
 
         written = write_all(results, formats=formats, out_dir=writer.dir)
-    _print_summary(results, written)
-    return 0
+    check_problems.report()
+    _print_summary(results, written, stats, errors=check_problems.count, live_count=writer.count)
+    return 0 if any(r.ok for r in results) else 1
 
 
 def _providers_from(args: argparse.Namespace, cfg: Config) -> list[str] | None:
@@ -595,7 +723,36 @@ async def _apply_target_filter(
     return [r for r in results if not r.ok or (r.proxy, r.protocol) in passing]
 
 
-def _print_summary(results: list[CheckResult], written: list[Path]) -> None:
+def _explain_empty(stats: dict[str, int] | None, errors: int, live_count: int = 0) -> str:
+    """Say why none of the proxies can be kept, from the check-phase tallies.
+
+    ``live_count`` is what the live writer put in ``results.jsonl``: a proxy
+    is written as soon as it checks out, and a later step (country lookup,
+    target filter) can still drop it.
+    """
+    if not stats:
+        return "none of the proxies passed the check."
+    text = (
+        f"of {stats['scraped']:,} scraped proxies, {stats['port_closed']:,} had a closed port, "
+        f"{stats['no_answer']:,} did not answer a judge server, "
+        f"{stats['rejected']:,} failed the stability or HTTPS test "
+        f"and {stats['too_slow']:,} {'was' if stats['too_slow'] == 1 else 'were'} slower than the limit"
+    )
+    if errors:
+        text += f", and {errors:,} could not be checked because of errors"
+    if live_count:
+        return f"{text}. {live_count:,} passed the check and are in results.jsonl, but none is left as working."
+    return text + ". results.jsonl is empty."
+
+
+def _print_summary(
+    results: list[CheckResult],
+    written: list[Path],
+    stats: dict[str, int] | None = None,
+    *,
+    errors: int = 0,
+    live_count: int = 0,
+) -> None:
     ok = [r for r in results if r.ok]
     console.print()
     if ok:
@@ -608,7 +765,7 @@ def _print_summary(results: list[CheckResult], written: list[Path]) -> None:
     if written:
         console.print(f"\n  [bold {GREEN}]Saved:[/] " + ", ".join(str(p) for p in written))
     if not ok:
-        console.print("[yellow]No working proxies.[/yellow]")
+        console.print(f"[red]No working proxies:[/red] {_explain_empty(stats, errors, live_count)}")
 
 
 # Entry point.
@@ -662,6 +819,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     except KeyboardInterrupt:
         console.print("\n[red]Stopped.[/red]")
         return 130
+    except Exception as exc:
+        # A broken writer or a bug: say what failed and where instead of
+        # dropping a bare traceback after the progress display.
+        console.print(f"\n[red]Run failed: {type(exc).__name__}: {escape(str(exc))}{where_raised(exc)}[/red]")
+        return 1
     return rc
 
 

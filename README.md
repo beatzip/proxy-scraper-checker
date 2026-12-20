@@ -80,7 +80,40 @@ output/
 
 `results.jsonl` and `working_*.txt` are written while the run is going. If
 the program crashes or you press Ctrl-C, those files still hold every proxy
-that had passed so far. Nothing is lost.
+that had passed so far. Nothing is lost. They hold the same proxies as the
+final files: one that answered but was slower than the preset's limit is
+left out of all of them.
+
+*Scrape only* makes a folder of its own, with one `raw_<protocol>.txt` per
+protocol, written as each source comes in:
+
+```text
+output/
+  run_2026-12-20_000648/
+    raw_http.txt              1.2.3.4:8080, one address per line, no duplicates
+    raw_socks5.txt
+```
+
+If you pick other formats as well, they are added next to the TXT files when
+the scrape is over; the TXT lists are not written a second time.
+
+### When nothing is found
+
+The program says why instead of just ending:
+
+- A source that could not be downloaded or parsed is listed with the reason
+  (`HTTP 404`, `timed out after 15s`, `no proxies found in 1,204 bytes`, ...)
+  and the other sources are still used.
+- If not one source delivers a proxy, *Scrape only* prints
+  `Nothing was scraped`, writes no file and leaves no empty folder behind.
+- If no proxy passes the check, the run prints how many had a closed port,
+  how many never answered a judge server, how many failed the stability (or,
+  with `--require-https`, the HTTPS) test and how many were too slow.
+- A proxy that makes the checker itself fail is reported with the error; the
+  other proxies are still checked.
+
+The exit code is `0` when at least one proxy was written and `1` when the
+run ended without any, so scripts can tell the two apart.
 
 ## Output formats
 
@@ -121,7 +154,12 @@ python main.py proxies.txt --non-interactive     # test a file you already have
 python main.py --providers monosans,proxifly     # only these providers
 python main.py --list-providers                  # show providers
 python main.py --enrich                          # add country and anonymity
+python main.py --scrape -f txt                   # scrape only, no checking
+python main.py --require-https                   # keep only proxies that tunnel HTTPS
 ```
+
+`--require-https` is off by default: most free proxies only pass plain
+HTTP, and with the check on almost everything is rejected.
 
 ### Presets
 

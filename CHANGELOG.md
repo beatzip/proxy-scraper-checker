@@ -6,18 +6,57 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Fixed
-- Runs ended with an empty `results.jsonl` and no `working_*.txt`. Since 3.4.4
-  every proxy had to pass a verified HTTPS request, and in the ULTIMATE preset
-  that request got about 1 second. Most free proxies speak plain HTTP only, so
-  nearly all were dropped. The HTTPS check is now off by default; pass
-  `--require-https` for the strict mode. In strict mode the HTTPS request gets
-  its own 4 second budget instead of what is left of the check timeout.
+- **Scrape only** ended after a moment with an empty `output/run_<...>/`
+  folder and a traceback. The scraper hands each source to the writer as
+  `(source, proxies)`, but the writer was given a method that expected
+  `(protocol, proxies)`, so the first source that delivered proxies crashed
+  the run before anything was written. Scrape only now writes
+  `raw_<protocol>.txt` as each source comes in, lists the files it wrote and
+  does not write the same TXT lists a second time at the end.
+- **Scrape and check** ended with an empty `results.jsonl`. Three defects on
+  the checking path could each cause it, and all three are fixed:
+  - The port prefilter opened up to 3000 sockets at once. With the usual
+    limit of 1024 open files per process the run died with
+    `OSError: [Errno 24] Too many open files` before any proxy was checked.
+    The number of parallel checks now stays well below the process limit.
+  - With `--require-https`, a SOCKS proxy's session was closed before the
+    HTTPS request that reused it, so every SOCKS proxy that got that far
+    failed with `Session is closed`.
+  - `aiohttp_socks.ProxyConnectionError` and `ProxyTimeoutError` (a proxy
+    that refuses or drops the connection) were not caught, so one such SOCKS
+    proxy could stop the whole run.
+- `results.jsonl` and the live `working_*.txt` files took every proxy that
+  answered a judge server, including those slower than the preset's limit,
+  while the final files and the summary left those out. The live files now
+  hold the same proxies as the final files.
+- A source that failed (HTTP error, timeout, empty or unparseable page) was
+  only noted in `sources_health.json`. Failures are now listed with the
+  reason at the end of the run, and the other sources are still used.
+- A run that ends without a single working proxy printed `No working
+  proxies.` and exited as a success. It now prints how many proxies had a
+  closed port, did not answer, failed the stability or HTTPS test or were
+  too slow, and exits with code 1.
+- An exception in a writer or progress callback stopped the run while other
+  source tasks kept running in the background. All tasks are now stopped
+  first, and the program reports which callback failed and where.
+- Runs since 3.4.4: every proxy had to pass a verified HTTPS request, and in
+  the ULTIMATE preset that request got about 1 second. Most free proxies
+  speak plain HTTP only, so nearly all were dropped. The HTTPS check is now
+  off by default; pass `--require-https` for the strict mode. In strict mode
+  the HTTPS request gets its own 4 second budget instead of what is left of
+  the check timeout.
 - The wizard summary line (protocols, output, preset) was printed once and
   never refreshed, so picks looked ignored. It is now reprinted after the picks.
 - `start.bat` closed the window the moment the program ended, hiding the
   result table and any error. It now waits for a key.
 - `__version__` still said 3.4.5, so the banner and `--version` could not tell
   3.4.5 (142 sources) from 3.4.6 (214 sources). It now says 3.4.6.
+
+### Added
+- `tests/test_regression_runs.py`: 29 tests that run the command line with
+  mocked sources and a deterministic judge server, covering both empty-output
+  bugs, source failures, callback errors, the open-files limit and the
+  "nothing found" reports.
 
 ## [3.4.6] - 2026-12-19
 
